@@ -585,3 +585,374 @@ fn mcp_hardening_framing_profile_validation_and_subprocess_isolation() {
         "waive_scene must revalidate binary on disk and reject Stale scene immediately"
     );
 }
+
+#[test]
+fn mcp_l10n_profile_tools_and_plan_pending_to_stale() {
+    let dir = tempdir().unwrap();
+    let iso = dir.path().join("game.iso");
+    std::fs::write(&iso, b"game iso v1").unwrap();
+
+    let prep = dir.path().join("prepared_pt-BR.json");
+    std::fs::write(
+        &prep,
+        r#"[
+            {
+                "scene_id": "sc1", "line_id": "l1", "box_name": "dialogue",
+                "source": "JP", "wrapped_text": "Olá, coração!",
+                "box_w_px": 180, "max_line_px": 120, "expansion_ratio": 1.2
+            },
+            {
+                "scene_id": "menu_main", "line_id": "opt1", "box_name": "menu",
+                "source": "NEW", "wrapped_text": "Novo Jogo",
+                "box_w_px": 120, "max_line_px": 90, "expansion_ratio": 1.1
+            }
+        ]"#,
+    )
+    .unwrap();
+
+    // Create a clean PNG frame for direct av_check_l10n and manifest check-dump
+    let png_path = dir.path().join("dlg.png");
+    let mut img = image::RgbaImage::from_pixel(160, 64, image::Rgba([20, 30, 70, 255]));
+    for x in (16..100).step_by(6) {
+        for dy in 0..8 {
+            img.put_pixel(x, 20 + dy, image::Rgba([245, 245, 245, 255]));
+        }
+        img.put_pixel(x + 1, 20, image::Rgba([245, 245, 245, 255]));
+        img.put_pixel(x + 2, 20, image::Rgba([245, 245, 245, 255]));
+        img.put_pixel(x + 2, 24, image::Rgba([245, 245, 245, 255]));
+    }
+    img.save_with_format(&png_path, image::ImageFormat::Png)
+        .unwrap();
+
+    let l10n_manifest = dir.path().join("l10n_scene_manifest.json");
+    std::fs::write(
+        &l10n_manifest,
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "project_id": "l10n_mcp_proj",
+            "binary_path": iso.to_string_lossy(),
+            "scene_id": "dlg_check",
+            "frames": [{ "frame_index": 0, "buffers": { "final": "dlg.png" } }],
+            "l10n": {
+                "target_lang": "pt-BR",
+                "enable_paddle_ocr": false,
+                "expected_boxes": [{
+                    "expected_text": "Olá, coração!",
+                    "roi": [8, 12, 140, 36],
+                    "border_inset_px": 2
+                }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let ledger_path = dir.path().join("l10n_ledger.redb");
+    let scaffolds_dir = dir.path().join("scaffolds");
+    let exe = env!("CARGO_BIN_EXE_agy-vision");
+
+    // 1. Full profile exposes all 10 tools and executes av_ocr_status, av_plan_l10n, av_check_l10n
+    let mut child = Command::new(exe)
+        .args([
+            "mcp",
+            "--profile",
+            "full",
+            "--ledger",
+            ledger_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let list_full = send_ndjson(
+        &mut stdin,
+        &mut reader,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    );
+    let full_names: Vec<&str> = list_full["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(full_names.len(), 10);
+    for expected in ["av_check_l10n", "av_plan_l10n", "av_ocr_status"] {
+        assert!(full_names.contains(&expected));
+    }
+
+    let ocr_resp = send_ndjson(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "av_ocr_status", "arguments": {} }
+        }),
+    );
+    assert_eq!(ocr_resp["result"]["isError"], false);
+
+    let plan_resp = send_ndjson(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "av_plan_l10n",
+                "arguments": {
+                    "project_id": "l10n_mcp_proj",
+                    "prepared_json_path": prep,
+                    "binary_path": iso,
+                    "out_dir": scaffolds_dir,
+                    "max_samples": 10
+                }
+            }
+        }),
+    );
+    assert_eq!(plan_resp["result"]["isError"], false);
+    assert_eq!(plan_resp["result"]["structuredContent"]["checkpoints"].as_array().unwrap().len(), 2);
+
+    // Direct PNG check via av_check_l10n
+    let check_png = send_ndjson(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "av_check_l10n",
+                "arguments": {
+                    "image_path": png_path,
+                    "expected_text": "Olá, coração!",
+                    "roi": [8, 12, 140, 36],
+                    "enable_paddle_ocr": false
+                }
+            }
+        }),
+    );
+    assert_eq!(check_png["result"]["isError"], false);
+    assert_eq!(check_png["result"]["structuredContent"]["passed"], true);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    // Verify Pending -> Stale when ISO mutates on disk
+    let ledger = QaLedger::open(&ledger_path).unwrap();
+    let st_pending = ledger.suite_status("l10n_mcp_proj", Some(&iso)).unwrap();
+    assert!(!st_pending.ready_for_gallery);
+    assert!(st_pending.scenes.iter().all(|s| s.status == SceneStatus::Pending));
+
+    std::fs::write(&iso, b"game iso v2 patched").unwrap();
+    let st_stale = ledger.suite_status("l10n_mcp_proj", Some(&iso)).unwrap();
+    assert!(st_stale.scenes.iter().all(|s| s.status == SceneStatus::Stale));
+
+    // 2. --profile l10n exposes 8 tools, runs av_check_dump with l10n only, blocks escalation & golden tools
+    let mut child_l10n = Command::new(exe)
+        .args([
+            "mcp",
+            "--profile",
+            "l10n",
+            "--ledger",
+            ledger_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin_l = child_l10n.stdin.take().unwrap();
+    let mut reader_l = BufReader::new(child_l10n.stdout.take().unwrap());
+
+    let list_l10n = send_ndjson(
+        &mut stdin_l,
+        &mut reader_l,
+        &json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" }),
+    );
+    let l10n_names: Vec<&str> = list_l10n["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(l10n_names.len(), 8);
+    assert!(!l10n_names.contains(&"av_diff_golden"));
+    assert!(!l10n_names.contains(&"av_promote_golden"));
+
+    let check_l10n_dump = send_ndjson(
+        &mut stdin_l,
+        &mut reader_l,
+        &json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "av_check_dump", "arguments": { "manifest_path": l10n_manifest } }
+        }),
+    );
+    assert_eq!(check_l10n_dump["result"]["isError"], false);
+    assert!(check_l10n_dump["result"]["structuredContent"]["video"].is_null());
+    assert!(check_l10n_dump["result"]["structuredContent"]["audio"].is_null());
+    assert_eq!(check_l10n_dump["result"]["structuredContent"]["l10n"]["passed"], true);
+
+    let escalated = send_ndjson(
+        &mut stdin_l,
+        &mut reader_l,
+        &json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {
+                "name": "av_check_dump",
+                "arguments": { "manifest_path": l10n_manifest, "profile": "full" }
+            }
+        }),
+    );
+    assert_eq!(escalated["result"]["isError"], true);
+
+    drop(stdin_l);
+    assert!(child_l10n.wait().unwrap().success());
+}
+
+#[test]
+fn cli_plan_l10n_and_check_l10n_with_relative_paths() {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("captures")).unwrap();
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("game.iso"), b"iso relative test").unwrap();
+
+    std::fs::write(
+        dir.path().join("sub").join("prepared_pt-BR.json"),
+        r#"[{
+            "scene_id": "sc1",
+            "line_id": "l1",
+            "box_name": "dialogue",
+            "source": "JP",
+            "wrapped_text": "Olá, coração!",
+            "box_w_px": 140.0,
+            "box_h_px": 32.0
+        }]"#,
+    )
+    .unwrap();
+
+    let mut dlg = image::RgbaImage::from_pixel(160, 64, image::Rgba([20, 30, 70, 255]));
+    for x in (16..100).step_by(6) {
+        for dy in 0..8 {
+            dlg.put_pixel(x, 20 + dy, image::Rgba([245, 245, 245, 255]));
+        }
+        dlg.put_pixel(x + 1, 20, image::Rgba([245, 245, 245, 255]));
+        dlg.put_pixel(x + 2, 20, image::Rgba([245, 245, 245, 255]));
+        dlg.put_pixel(x + 2, 24, image::Rgba([245, 245, 245, 255]));
+    }
+    dlg.save_with_format(dir.path().join("captures").join("dlg.png"), image::ImageFormat::Png)
+        .unwrap();
+
+    let mut ref_diff = image::RgbaImage::from_pixel(160, 64, image::Rgba([20, 30, 70, 255]));
+    for x in (20..60).step_by(6) {
+        for dy in 0..8 {
+            ref_diff.put_pixel(x, 42 + dy, image::Rgba([245, 245, 245, 255]));
+        }
+    }
+    ref_diff
+        .save_with_format(dir.path().join("captures").join("ref_diff.png"), image::ImageFormat::Png)
+        .unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_agy-vision");
+
+    // 1. plan-l10n with relative --prepared-json and --binary-path
+    let plan_out = Command::new(exe)
+        .current_dir(dir.path())
+        .args([
+            "plan-l10n",
+            "--project",
+            "rel_proj",
+            "--prepared-json",
+            "sub/prepared_pt-BR.json",
+            "--binary-path",
+            ".\\game.iso",
+            "--out-dir",
+            "out/plan",
+            "--no-register",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        plan_out.status.success(),
+        "plan-l10n failed: {}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+
+    let plan_json: Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    let manifest_rel = PathBuf::from(
+        plan_json["checkpoints"][0]["manifest_path"]
+            .as_str()
+            .unwrap(),
+    );
+    let manifest_abs = if manifest_rel.is_absolute() {
+        manifest_rel.clone()
+    } else {
+        dir.path().join(&manifest_rel)
+    };
+    let mut scaffold: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_abs).unwrap()).unwrap();
+    let capture_dst = manifest_abs.parent().unwrap().join("capture.png");
+    std::fs::copy(dir.path().join("captures").join("dlg.png"), &capture_dst).unwrap();
+    scaffold["frames"] = json!([{ "frame_index": 0, "buffers": { "final": "capture.png" } }]);
+    scaffold["l10n"]["enable_paddle_ocr"] = json!(false);
+    std::fs::write(&manifest_abs, serde_json::to_string_pretty(&scaffold).unwrap()).unwrap();
+
+    // Scaffold generated by plan-l10n must work with check-dump from any CWD
+    let check_scaffold = Command::new(exe)
+        .current_dir(dir.path())
+        .args([
+            "check-dump",
+            "--manifest",
+            manifest_rel.to_str().unwrap(),
+            "--profile",
+            "l10n",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        check_scaffold.status.success(),
+        "check-dump on plan-l10n scaffold failed: {}\n{}",
+        String::from_utf8_lossy(&check_scaffold.stdout),
+        String::from_utf8_lossy(&check_scaffold.stderr)
+    );
+
+    // 2. check-l10n --image with relative paths in subdirectories
+    let check_rel_pass = Command::new(exe)
+        .current_dir(dir.path())
+        .args([
+            "check-l10n",
+            "--image",
+            "captures/dlg.png",
+            "--reference-untranslated",
+            "captures/ref_diff.png",
+            "--prepared-json",
+            "sub/prepared_pt-BR.json",
+            "--expected-text",
+            "Olá, coração!",
+            "--roi",
+            "8,12,140,36",
+            "--no-paddle-ocr",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        check_rel_pass.status.success(),
+        "check-l10n relative pass failed: {}",
+        String::from_utf8_lossy(&check_rel_pass.stderr)
+    );
+
+    let check_rel_fail = Command::new(exe)
+        .current_dir(dir.path())
+        .args([
+            "check-l10n",
+            "--image",
+            "captures/dlg.png",
+            "--reference-untranslated",
+            "captures/dlg.png",
+            "--expected-text",
+            "Olá, coração!",
+            "--roi",
+            "8,12,140,36",
+            "--no-paddle-ocr",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(check_rel_fail.status.code(), Some(2));
+}

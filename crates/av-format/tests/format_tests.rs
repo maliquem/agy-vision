@@ -387,3 +387,63 @@ fn manifest_strips_utf8_bom_and_helpers_reject_short_slices() {
             .is_err()
     );
 }
+
+#[test]
+fn opens_png_transparently_and_parses_l10n_manifest() {
+    let dir = tempdir().unwrap();
+    let png_path = dir.path().join("frame.png");
+    let mut img = image::RgbaImage::new(4, 3);
+    img.put_pixel(2, 1, image::Rgba([10, 120, 240, 200]));
+    img.save_with_format(&png_path, image::ImageFormat::Png)
+        .unwrap();
+
+    let buf = MmapRqaBuffer::open(&png_path).unwrap();
+    assert_eq!(buf.width(), 4);
+    assert_eq!(buf.height(), 3);
+    assert!(buf.is_top_left());
+    assert!(buf.is_srgb());
+    assert_eq!(buf.read_rgba_srgb_u8(2, 1), [10, 120, 240, 200]);
+
+    let m_path = dir.path().join("l10n_manifest.json");
+    std::fs::write(
+        &m_path,
+        r#"{
+            "schema_version": 1,
+            "project_id": "l10n_fmt",
+            "scene_id": "dlg_01",
+            "l10n": {
+                "target_lang": "pt-BR",
+                "prepared_json_path": "prepared_pt-BR.json",
+                "allow_eastern_chars": ["○", "×"],
+                "expected_boxes": [{
+                    "scene_id": "sc1",
+                    "line_id": "l1",
+                    "expected_text": "Olá!",
+                    "roi": [4, 8, 120, 32]
+                }]
+            }
+        }"#,
+    )
+    .unwrap();
+    let parsed = DumpManifest::from_file(&m_path).unwrap();
+    let l10n = parsed.l10n.as_ref().unwrap();
+    assert_eq!(l10n.target_lang.as_deref(), Some("pt-BR"));
+    assert_eq!(l10n.allow_eastern_chars, vec!['○', '×']);
+    assert_eq!(
+        l10n.resolve_prepared_json(dir.path()),
+        Some(dir.path().join("prepared_pt-BR.json"))
+    );
+    assert_eq!(l10n.expected_boxes[0].border_inset_px, 2);
+}
+
+#[test]
+fn workspace_cargo_lock_has_zero_cc_crate() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lock_path = manifest_dir.join("../..").join("Cargo.lock");
+    let lock_text = std::fs::read_to_string(&lock_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", lock_path.display()));
+    assert!(
+        !lock_text.contains("name = \"cc\""),
+        "Cargo.lock must NEVER contain `name = \"cc\"` (zero C-build invariant violated)"
+    );
+}

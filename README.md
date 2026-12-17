@@ -10,10 +10,11 @@ O workspace é compilado para o toolchain `x86_64-pc-windows-gnullvm` (configura
 
 | Crate | Responsabilidade | Principais módulos / dependências |
 | :--- | :--- | :--- |
-| `av-format` | Contrato `.rqabuf`, mmap zero-copy (`MmapRqaBuffer`), conversões sRGB/linear, parser `DumpManifest`, BLAKE3 puro | `bytemuck`, `half`, `memmap2`, `serde`, `serde_json` |
+| `av-format` | Contrato `.rqabuf` + leitura transparente de `.png`, mmap zero-copy (`MmapRqaBuffer`), conversões sRGB/linear, parser `DumpManifest` (incluindo bloco opcional `l10n`), BLAKE3 puro | `bytemuck`, `half`, `image` (PNG), `memmap2`, `serde`, `serde_json` |
 | `av-video` | Auditoria paralela por tiles `64x64`, 6 regras determinísticas de renderização, diff golden e pranchas PNG 2×2 | `rayon`, `image` (PNG only), `av-format` |
 | `av-audio` | Leitura/escrita IEEE Float32 pré-clamp (com fallback PCM) e 4 regras DSP determinísticas | `hound`, `realfft`, `av-format` |
-| `av-cli` | Binário `agy-vision`, subcomandos CLI, FSM anti-atalho em `qa_ledger.redb`, gerador HTML e servidor MCP `stdio` | `clap`, `redb`, `postcard`, `av-format`, `av-video`, `av-audio` |
+| `av-l10n` | QA determinístico de localização/tradução de jogos: 7 regras `L10N_*`, PaddleOCR v4 ONNX dinâmico (`load-dynamic`, zero `cc`) + Stage 0 pure-Rust + ponte `gametrans` | `ort` (`load-dynamic`), `libloading`, `rayon`, `image`, `av-format`, `av-video`, `av-audio` |
+| `av-cli` | Binário `agy-vision`, subcomandos CLI, FSM anti-atalho em `qa_ledger.redb`, gerador HTML e servidor MCP `stdio` (10 tools) | `clap`, `redb`, `postcard`, `av-format`, `av-video`, `av-audio`, `av-l10n` |
 
 ---
 
@@ -171,9 +172,36 @@ Quando `binary_path` existe no disco, o `agy-vision` calcula o BLAKE3 real do ex
   "audio": {
     "wav_path": "audio_capture.wav",
     "reference_wav_path": "audio_reference_1x.wav"
+  },
+  "l10n": {
+    "target_lang": "pt-BR",
+    "source_lang": "ja",
+    "prepared_json_path": ".gametrans/insertion/prepared_pt-BR.json",
+    "font_widths_path": ".gametrans/insertion/font_widths.json",
+    "reference_untranslated_path": "ref_jp.png",
+    "source_glyph_sheets": ["jp_font_sheet.png"],
+    "fmv_manifest_path": ".gametrans/fmv/manifest.json",
+    "audio_time_ms": 1500,
+    "allow_eastern_chars": ["○", "×"],
+    "enable_paddle_ocr": true,
+    "expected_boxes": [
+      {
+        "box_id": "dlg_0",
+        "scene_id": "sc_001",
+        "line_id": "l1",
+        "page_index": 0,
+        "expected_text": "Olá, guerreiro!",
+        "source_text": "こんにちは",
+        "roi": [16, 140, 288, 64],
+        "border_inset_px": 2,
+        "role": "dialogue"
+      }
+    ]
   }
 }
 ```
+
+> **Suporte transparente a `.png`:** `MmapRqaBuffer::open` detecta automaticamente a assinatura PNG (`\x89PNG\r\n\x1a\n`) e decodifica como `Rgba8Unorm` (`FLAG_TOP_LEFT_ORIGIN | FLAG_SRGB`), permitindo auditar capturas `.png` diretamente além de `.rqabuf`.
 
 ---
 
@@ -206,6 +234,20 @@ Lê arquivos WAV em **IEEE Float32 pré-clamp** (com fallback para PCM inteiro) 
 | `AUD_CLICK_POP` | `audio.wav_path` presente | Calcula 2ª derivada `|x[i] - 2x[i-1] + x[i-2]|` e compara contra `15.0x` a mediana local de até 32 vizinhos (16 à esquerda + 16 à direita fora de `[i-2..=i+2]`), com piso absoluto `0.15`. |
 | `AUD_UNDERRUN_GAP` | `audio.wav_path` ou `telemetry.audio_ring_underruns > 0` | Falha se `telemetry.audio_ring_underruns > 0` ou se houver trechos internos de zeros digitais (`|s| <= 1e-6` por `>= max(sample_rate/1000, 32)` amostras) cercados por áudio ativo (`RMS >= 0.01` em janelas de 10 ms antes e depois). |
 | `AUD_PITCH_DRIFT` | `audio.wav_path` + `audio.reference_wav_path` | FFT Hann de 16384 pontos via `realfft` mapeada em perfil logarítmico `1 cent/bin` (`50 Hz..8000 Hz`) + correlação cruzada com interpolação parabólica sub-cent; falha se correlação `>= 0.25` e `|drift| > 15.0 cents` (identifica desvios clássicos `44.1 kHz <-> 48 kHz` de ~`146.7 cents`). |
+
+### Localização / Tradução (`av-l10n`)
+
+Carrega `.rqabuf` ou `.png` transparentemente, integra artefatos do `gametrans` (`prepared_<lang>.json`, `font_widths.json`, `fmv/manifest.json`/`.srt`) e utiliza PaddleOCR v4 ONNX dinâmico (`libloading` + `ort` `load-dynamic` carregando `onnxruntime.dll` em tempo de execução, sem `cc`, com pré-filtro Stage 0 pure-Rust e fallback CLI `AGY_VISION_OCR_CMD`/`GAMETRANS_STAGE1_OCR_CMD`).
+
+| Regra (`rule_id`) | Condição / Entradas | Critério determinístico |
+| :--- | :--- | :--- |
+| `L10N_UNTRANSLATED_SOURCE` | `reference_untranslated_path`, PaddleOCR dinâmico, `source_glyph_sheets` ou idioma alvo ocidental | Falha se a ROI tiver IoU `>= 0.90` contra o frame original não traduzido, se o OCR detectar caracteres orientais fora de `allow_eastern_chars` / texto igual a `source_text`, se houver match NCC `>= 0.88` contra `source_glyph_sheets` ou blocos quadrados densos com topologia de traços CJK. |
+| `L10N_EXPECTED_TEXT_MISMATCH` | `expected_text` / `prepared_<lang>.json` (`char_count >= 5`) | Falha se a quantidade de bandas de linha divergir grosseiramente do esperado, se a largura renderizada for `< 45%` da esperada por `font_widths.json` (truncamento precoce), ou se OCR latino de alta confiança (`>= 0.80`) tiver similaridade `< 0.35`. |
+| `L10N_BOX_OVERFLOW_CLIP` | `roi` + `border_inset_px` / `box_w_px` / `box_h_px` | Distingue molduras estáticas contínuas (`> 70%` do perímetro uniforme) e falha se glifos invadirem `border_inset_px` ou os limites da caixa (`>= 4` pixels). |
+| `L10N_MOJIBAKE_GARBLED_GLYPH` | Bandas de texto na ROI (+ OCR opcional) | Falha ao detectar blocos *tofu* sólidos (`w >= 5, h >= 7`, fill `>= 0.88`), xadrez/tile corrompido (`XOR rate > 0.62`), buracos anômalos (`> 2.6 * space_px`) no meio de palavras PT-BR com diacríticos, ou tags vazadas (`{COLOR`, `<VAR`, `[RAW:`, `%s`, `%d`, `\n`). |
+| `L10N_LINE_OVERLAP_EMPTY` | `expected_text` visível | Falha se a caixa estiver vazia (`< 12` pixels de glifo / `< 0.2%`) ou se 2+ linhas esperadas colidirem numa única mancha vertical contínua `>= 1.75 * cell_h` sem vale intermediário. |
+| `L10N_TEXTURE_ALPHA_HALO` | `ui_plane` ou `platform_alpha_mode` (`ps2_tm2`, `ps1_tim`) | Detecta escala alpha PS2 TM2 `0..128` não expandida (`max_alpha` em `[0.45, 0.53]`, nenhum pixel `> 0.60`) e halos retangulares opacos PS1 TIM / chroma-key (`>= 60%` preto/magenta/verde opaco ao redor dos glifos). |
+| `L10N_SUBTITLE_UNDUB_SYNC` | `fmv_manifest_path` (`.srt` ou `manifest.json`) + `audio_time_ms` ou `role: "subtitle"` + WAV | Falha se faltar legenda durante cue ativo (`±120 ms`) ou fala ativa (`RMS >= 0.025`), ou se houver legenda presa durante cue `skip: true` / silêncio `> 300 ms`. |
 
 ---
 
@@ -272,6 +314,15 @@ agy-vision waive-scene --ledger qa_ledger.redb --project my-recomp-game --scene 
 
 # Valida o gate da FSM e gera gallery.html
 agy-vision build-gallery --ledger qa_ledger.redb --project my-recomp-game --output out/gallery.html --binary-path .\build\game.exe
+
+# Auditoria direta de localização em um PNG ou manifest.json
+agy-vision check-l10n --image dlg.png --expected-text "Olá, coração!" --roi 8,12,140,36 --out-dir out/diag
+
+# Gera plano de amostragem anti-atalho a partir do gametrans e pré-registra Pending no ledger
+agy-vision plan-l10n --ledger qa_ledger.redb --project bof4_ptbr --gametrans-dir C:\projetos\bof4 --target-lang pt-BR --binary-path .\bof4.iso --out-dir out/l10n_plan
+
+# Verifica disponibilidade dinâmica de onnxruntime.dll + modelos PaddleOCR v4 ONNX
+agy-vision ocr-status
 ```
 
 ### Servidor MCP `stdio` (`agy-vision mcp`)
@@ -279,9 +330,10 @@ agy-vision build-gallery --ledger qa_ledger.redb --project my-recomp-game --outp
 O servidor implementa JSON-RPC 2.0 sobre `stdin`/`stdout` (protocolo `2024-11-05`) detectando automaticamente framing **NDJSON** (uma linha JSON por mensagem) ou **`Content-Length`** (cabeçalho HTTP-style, limite de `16 MiB` por mensagem).
 
 Perfis suportados via `--profile`:
-- `full` (padrão): expõe todas as 7 tools e executa vídeo + áudio.
-- `visual`: expõe todas as 7 tools e executa apenas regras de vídeo.
-- `audio`: executa apenas regras de áudio e oculta/desabilita `av_diff_golden` e `av_promote_golden`.
+- `full` (padrão): expõe todas as **10 tools** e executa vídeo + áudio (+ `av-l10n` quando `l10n` estiver presente no manifesto).
+- `visual`: expõe as 7 tools originais de vídeo/suíte e executa apenas regras de vídeo.
+- `audio`: executa apenas regras de áudio e oculta/desabilita golden diff e tools `l10n`.
+- `l10n`: expõe 8 tools (`av_suite_status`, `av_run_scene`, `av_run_batch`, `av_check_dump`, `av_check_l10n`, `av_plan_l10n`, `av_ocr_status`, `av_build_gallery`) e executa apenas regras de localização.
 
 #### Snippet para Antigravity / Claude Code
 
@@ -313,3 +365,6 @@ Perfis suportados via `--profile`:
 | `av_diff_golden` | `manifest_path` | `ledger_path`, `project_id`, `scene_id`, `diag_out_dir` | Compara o buffer `final` atual contra o golden promovido (gera `diag_GOLDEN_DIFF_<scene>.png` em divergências). |
 | `av_promote_golden` | `manifest_path` | `ledger_path`, `project_id`, `scene_id` | Promove o buffer `final` validado como referência golden em `qa_ledger.redb`. |
 | `av_build_gallery` | `project_id`, `output_html` | `ledger_path`, `binary_path` | Revalida BLAKE3 no disco, aplica o gate anti-atalho da FSM e gera `gallery.html`. |
+| `av_check_l10n` | — (`manifest_path` ou `image_path`) | `expected_text`, `source_text`, `roi`, `prepared_json_path`, `font_widths_path`, `reference_untranslated_path`, `source_glyph_sheets`, `fmv_manifest_path`, `audio_time_ms`, `allow_eastern_chars`, `enable_paddle_ocr`, `diag_out_dir`, etc. | Executa as 7 regras `L10N_*` + PaddleOCR dinâmico opcional sobre manifesto ou `.png`/`.rqabuf` direto e gera pranchas 2×2 `diag_L10N_*.png`. |
+| `av_plan_l10n` | `project_id` | `prepared_json_path`, `gametrans_dir`, `target_lang`, `binary_path`, `binary_blake3`, `ledger_path`, `out_dir`, `max_samples`, `register_in_ledger` | Seleciona checkpoints críticos anti-atalho (100% diacríticos PT-BR, expansões, UI fixa, gráficos e FMV), grava scaffolds `manifest.json` e registra `Pending` em `qa_ledger.redb`. |
+| `av_ocr_status` | — | `ocr_models_dir` | Verifica disponibilidade dinâmica de `onnxruntime.dll`, modelos PaddleOCR v4 ONNX e fallback CLI. |

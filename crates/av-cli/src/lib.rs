@@ -12,6 +12,7 @@ pub enum AuditProfile {
     Full,
     Visual,
     Audio,
+    L10n,
 }
 
 impl AuditProfile {
@@ -21,6 +22,10 @@ impl AuditProfile {
 
     pub const fn run_audio(self) -> bool {
         matches!(self, Self::Full | Self::Audio)
+    }
+
+    pub const fn run_l10n(self) -> bool {
+        matches!(self, Self::Full | Self::L10n)
     }
 }
 
@@ -32,6 +37,8 @@ pub enum CliError {
     Video(#[from] av_video::VideoError),
     #[error("audio audit error: {0}")]
     Audio(#[from] av_audio::AudioError),
+    #[error("l10n audit error: {0}")]
+    L10n(#[from] av_l10n::L10nError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]

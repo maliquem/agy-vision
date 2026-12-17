@@ -71,6 +71,153 @@ pub struct AudioSpec {
     pub reference_wav_path: Option<String>,
 }
 
+fn default_border_inset() -> u32 {
+    2
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExpectedTextBox {
+    #[serde(default)]
+    pub box_id: Option<String>,
+    #[serde(default)]
+    pub scene_id: Option<String>,
+    #[serde(default)]
+    pub line_id: Option<String>,
+    #[serde(default)]
+    pub page_index: u32,
+    #[serde(default)]
+    pub expected_text: Option<String>,
+    #[serde(default)]
+    pub source_text: Option<String>,
+    /// Optional `[x, y, width, height]` ROI in frame pixels.
+    #[serde(default)]
+    pub roi: Option<[u32; 4]>,
+    #[serde(default = "default_border_inset")]
+    pub border_inset_px: u32,
+    /// Role: "dialogue", "menu", "choice", "save_slot", "subtitle", "graphic"
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Alpha mode hint: "ps1_tim", "ps2_tm2", "standard"
+    #[serde(default)]
+    pub platform_alpha_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct L10nSpec {
+    #[serde(default)]
+    pub target_lang: Option<String>,
+    #[serde(default)]
+    pub source_lang: Option<String>,
+    #[serde(default)]
+    pub prepared_json_path: Option<String>,
+    #[serde(default)]
+    pub report_json_path: Option<String>,
+    #[serde(default)]
+    pub font_atlas_path: Option<String>,
+    #[serde(default)]
+    pub font_widths_path: Option<String>,
+    #[serde(default)]
+    pub source_glyph_sheets: Vec<String>,
+    #[serde(default)]
+    pub reference_untranslated_path: Option<String>,
+    #[serde(default)]
+    pub fmv_manifest_path: Option<String>,
+    #[serde(default)]
+    pub audio_time_ms: Option<u64>,
+    #[serde(default)]
+    pub allow_eastern_chars: Vec<char>,
+    #[serde(default = "default_true")]
+    pub enable_paddle_ocr: bool,
+    #[serde(default)]
+    pub ocr_models_dir: Option<String>,
+    #[serde(default)]
+    pub expected_boxes: Vec<ExpectedTextBox>,
+}
+
+impl Default for L10nSpec {
+    fn default() -> Self {
+        Self {
+            target_lang: None,
+            source_lang: None,
+            prepared_json_path: None,
+            report_json_path: None,
+            font_atlas_path: None,
+            font_widths_path: None,
+            source_glyph_sheets: Vec::new(),
+            reference_untranslated_path: None,
+            fmv_manifest_path: None,
+            audio_time_ms: None,
+            allow_eastern_chars: Vec::new(),
+            enable_paddle_ocr: true,
+            ocr_models_dir: None,
+            expected_boxes: Vec::new(),
+        }
+    }
+}
+
+impl L10nSpec {
+    pub fn resolve_prepared_json(&self, base_dir: &Path) -> Option<PathBuf> {
+        self.prepared_json_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| resolve_relative(base_dir, p))
+    }
+
+    pub fn resolve_report_json(&self, base_dir: &Path) -> Option<PathBuf> {
+        self.report_json_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| resolve_relative(base_dir, p))
+    }
+
+    pub fn resolve_font_atlas(&self, base_dir: &Path) -> Option<PathBuf> {
+        self.font_atlas_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| resolve_relative(base_dir, p))
+    }
+
+    pub fn resolve_font_widths(&self, base_dir: &Path) -> Option<PathBuf> {
+        self.font_widths_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| resolve_relative(base_dir, p))
+    }
+
+    pub fn resolve_source_glyph_sheets(&self, base_dir: &Path) -> Vec<PathBuf> {
+        self.source_glyph_sheets
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| resolve_relative(base_dir, p))
+            .collect()
+    }
+
+    pub fn resolve_reference_untranslated(&self, base_dir: &Path) -> Option<PathBuf> {
+        self.reference_untranslated_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| resolve_relative(base_dir, p))
+    }
+
+    pub fn resolve_fmv_manifest(&self, base_dir: &Path) -> Option<PathBuf> {
+        self.fmv_manifest_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| resolve_relative(base_dir, p))
+    }
+
+    pub fn resolve_ocr_models_dir(&self, base_dir: &Path) -> Option<PathBuf> {
+        self.ocr_models_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| resolve_relative(base_dir, p))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DumpManifest {
     pub schema_version: u32,
@@ -92,6 +239,8 @@ pub struct DumpManifest {
     pub frames: Vec<FrameEntry>,
     #[serde(default)]
     pub audio: Option<AudioSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l10n: Option<L10nSpec>,
 }
 
 impl DumpManifest {

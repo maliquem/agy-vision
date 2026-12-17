@@ -1,10 +1,13 @@
-use crate::header::{RqaBufHeader, RqaPixelFormat, RqaSemantic};
+use crate::header::{FLAG_SRGB, FLAG_TOP_LEFT_ORIGIN, RqaBufHeader, RqaPixelFormat, RqaSemantic};
 use crate::{FormatError, Result};
 use half::f16;
+use image::ImageFormat;
 use memmap2::Mmap;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// IEC 61966-2-1 sRGB to linear light transfer function.
 #[inline]
@@ -60,8 +63,29 @@ pub struct MmapRqaBuffer {
 
 impl MmapRqaBuffer {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         let len = file.metadata()?.len();
+        if len >= 8 {
+            let mut sig = [0u8; 8];
+            file.read_exact(&mut sig)?;
+            if &sig == PNG_SIGNATURE {
+                file.seek(SeekFrom::Start(0))?;
+                let mut raw = Vec::with_capacity(len as usize);
+                file.read_to_end(&mut raw)?;
+                let decoded = image::load_from_memory_with_format(&raw, ImageFormat::Png)
+                    .map_err(|e| FormatError::Png(e.to_string()))?;
+                let rgba = decoded.into_rgba8();
+                let (w, h) = rgba.dimensions();
+                return Self::from_rgba8_owned(
+                    w,
+                    h,
+                    RqaSemantic::Final,
+                    1.0,
+                    FLAG_TOP_LEFT_ORIGIN | FLAG_SRGB,
+                    rgba.as_raw(),
+                );
+            }
+        }
         if len < 64 {
             return Err(FormatError::InvalidHeader(format!(
                 "file too small ({len} bytes < 64)"
@@ -70,6 +94,39 @@ impl MmapRqaBuffer {
         // SAFETY: read-only mapping of an immutable .rqabuf capture file.
         let mmap = unsafe { Mmap::map(&file)? };
         Self::from_backing(BufferBacking::Mmap(mmap))
+    }
+
+    pub fn from_rgba8_owned(
+        width: u32,
+        height: u32,
+        semantic: RqaSemantic,
+        scale_factor: f32,
+        flags: u32,
+        rgba_bytes: &[u8],
+    ) -> Result<Self> {
+        let header = RqaBufHeader::new(
+            width,
+            height,
+            0,
+            RqaPixelFormat::Rgba8Unorm,
+            semantic,
+            0,
+            scale_factor,
+            0.0,
+            1.0,
+            flags,
+        )?;
+        let expected = header.payload_bytes as usize;
+        if rgba_bytes.len() < expected {
+            return Err(FormatError::InvalidHeader(format!(
+                "rgba8 payload too small: {} < {expected}",
+                rgba_bytes.len()
+            )));
+        }
+        let mut owned = Vec::with_capacity(64 + expected);
+        owned.extend_from_slice(&header.to_le_bytes());
+        owned.extend_from_slice(&rgba_bytes[..expected]);
+        Self::from_bytes(owned)
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {

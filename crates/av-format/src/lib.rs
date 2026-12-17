@@ -14,8 +14,8 @@ pub use header::{
     RqaBufHeader, RqaPixelFormat, RqaSemantic,
 };
 pub use manifest::{
-    AudioSpec, BufferRef, DumpManifest, FrameBuffers, FrameEntry, Telemetry, hash_file_blake3,
-    resolve_binary_blake3,
+    AudioSpec, BufferRef, DumpManifest, ExpectedTextBox, FrameBuffers, FrameEntry, L10nSpec,
+    Telemetry, hash_file_blake3, resolve_binary_blake3, resolve_relative,
 };
 
 use thiserror::Error;
@@ -26,6 +26,8 @@ pub enum FormatError {
     Io(#[from] std::io::Error),
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("PNG decode error: {0}")]
+    Png(String),
     #[error("invalid rqabuf header: {0}")]
     InvalidHeader(String),
     #[error("invalid manifest: {0}")]

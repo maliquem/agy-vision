@@ -4,6 +4,10 @@ use av_audio::{AudioAuditReport, audit_manifest_audio};
 use av_format::{
     DumpManifest, MmapRqaBuffer, RqaSemantic, hash_file_blake3, resolve_binary_blake3,
 };
+use av_l10n::{
+    L10nAuditReport, L10nSamplingPlan, PaddleDynamicStatus, QuickL10nInput, audit_image_l10n,
+    audit_manifest_l10n, build_l10n_sampling_plan, plan_l10n_suite, probe_paddle_dynamic,
+};
 use av_video::{GoldenDiffReport, VideoAuditReport, audit_manifest, compare_golden_buffers};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -25,6 +29,8 @@ pub struct DumpAuditReport {
     pub passed: bool,
     pub video: Option<VideoAuditReport>,
     pub audio: Option<AudioAuditReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l10n: Option<L10nAuditReport>,
     pub failed_rules: Vec<String>,
     pub diagnostics: Vec<PathBuf>,
 }
@@ -87,6 +93,20 @@ pub fn check_dump(
         None
     };
 
+    let l10n = if profile == AuditProfile::L10n {
+        if manifest.l10n.is_none() {
+            return Err(CliError::InvalidArgument(format!(
+                "manifest '{}' has no 'l10n' section (required for --profile l10n)",
+                manifest_path.display()
+            )));
+        }
+        Some(audit_manifest_l10n(&manifest, &base_dir, &diag_dir)?)
+    } else if profile.run_l10n() && manifest.l10n.is_some() {
+        Some(audit_manifest_l10n(&manifest, &base_dir, &diag_dir)?)
+    } else {
+        None
+    };
+
     let mut failed_rules = Vec::new();
     let mut diagnostics = Vec::new();
 
@@ -105,6 +125,14 @@ pub fn check_dump(
             }
         }
     }
+    if let Some(ref l) = l10n {
+        for f in &l.findings {
+            if !f.passed {
+                failed_rules.push(f.rule_id.clone());
+            }
+        }
+        diagnostics.extend(l.diagnostics.iter().cloned());
+    }
 
     let passed = failed_rules.is_empty();
 
@@ -118,9 +146,178 @@ pub fn check_dump(
         passed,
         video,
         audio,
+        l10n,
         failed_rules,
         diagnostics,
     })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CheckL10nParams {
+    pub manifest_path: Option<PathBuf>,
+    pub image_path: Option<PathBuf>,
+    pub target_lang: Option<String>,
+    pub source_lang: Option<String>,
+    pub prepared_json_path: Option<PathBuf>,
+    pub scene_id: Option<String>,
+    pub line_id: Option<String>,
+    pub page_index: u32,
+    pub expected_text: Option<String>,
+    pub source_text: Option<String>,
+    pub roi: Option<[u32; 4]>,
+    pub border_inset_px: u32,
+    pub role: Option<String>,
+    pub platform_alpha_mode: Option<String>,
+    pub reference_untranslated_path: Option<PathBuf>,
+    pub font_atlas_path: Option<PathBuf>,
+    pub font_widths_path: Option<PathBuf>,
+    pub source_glyph_sheets: Vec<PathBuf>,
+    pub fmv_manifest_path: Option<PathBuf>,
+    pub audio_wav_path: Option<PathBuf>,
+    pub audio_time_ms: Option<u64>,
+    pub allow_eastern_chars: Vec<char>,
+    pub enable_paddle_ocr: bool,
+    pub ocr_models_dir: Option<PathBuf>,
+    pub diag_out_dir: Option<PathBuf>,
+}
+
+pub fn check_l10n(params: &CheckL10nParams) -> Result<L10nAuditReport> {
+    if let Some(ref manifest_or_dir) = params.manifest_path {
+        let mp = resolve_manifest_path(manifest_or_dir);
+        let base_dir = mp.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let diag_dir = params
+            .diag_out_dir
+            .clone()
+            .unwrap_or_else(|| base_dir.clone());
+        let manifest = DumpManifest::from_file(&mp)?;
+        return Ok(audit_manifest_l10n(&manifest, &base_dir, &diag_dir)?);
+    }
+
+    let Some(ref img_path) = params.image_path else {
+        return Err(CliError::InvalidArgument(
+            "check_l10n requires either 'manifest_path' or 'image_path'".into(),
+        ));
+    };
+
+    let diag_dir = params.diag_out_dir.clone().unwrap_or_else(|| {
+        img_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    });
+    let input = QuickL10nInput {
+        image_path: img_path.clone(),
+        target_lang: params.target_lang.clone(),
+        source_lang: params.source_lang.clone(),
+        prepared_json_path: params.prepared_json_path.clone(),
+        scene_id: params.scene_id.clone(),
+        line_id: params.line_id.clone(),
+        page_index: params.page_index,
+        expected_text: params.expected_text.clone(),
+        source_text: params.source_text.clone(),
+        roi: params.roi,
+        border_inset_px: params.border_inset_px,
+        role: params.role.clone(),
+        platform_alpha_mode: params.platform_alpha_mode.clone(),
+        reference_untranslated_path: params.reference_untranslated_path.clone(),
+        font_atlas_path: params.font_atlas_path.clone(),
+        font_widths_path: params.font_widths_path.clone(),
+        source_glyph_sheets: params.source_glyph_sheets.clone(),
+        fmv_manifest_path: params.fmv_manifest_path.clone(),
+        audio_wav_path: params.audio_wav_path.clone(),
+        audio_time_ms: params.audio_time_ms,
+        allow_eastern_chars: params.allow_eastern_chars.clone(),
+        enable_paddle_ocr: params.enable_paddle_ocr,
+        ocr_models_dir: params.ocr_models_dir.clone(),
+    };
+    Ok(audit_image_l10n(&input, &diag_dir)?)
+}
+
+#[derive(Debug, Clone)]
+pub struct PlanL10nParams {
+    pub project_id: String,
+    pub prepared_json_path: Option<PathBuf>,
+    pub gametrans_dir: Option<PathBuf>,
+    pub target_lang: String,
+    pub binary_path: Option<PathBuf>,
+    pub binary_blake3: Option<String>,
+    pub out_dir: Option<PathBuf>,
+    pub max_samples: usize,
+    pub register_in_ledger: bool,
+}
+
+pub fn plan_l10n(ledger: Option<&QaLedger>, params: &PlanL10nParams) -> Result<L10nSamplingPlan> {
+    let lang = if params.target_lang.trim().is_empty() {
+        "pt-BR"
+    } else {
+        params.target_lang.trim()
+    };
+
+    let plan = if let Some(ref prep_path) = params.prepared_json_path {
+        let ins_dir = prep_path.parent().unwrap_or_else(|| Path::new("."));
+        let atlas = ins_dir.join("font_atlas.png");
+        let widths = ins_dir.join("font_widths.json");
+        build_l10n_sampling_plan(
+            &params.project_id,
+            prep_path,
+            lang,
+            params.binary_path.as_deref(),
+            params.binary_blake3.as_deref(),
+            atlas.is_file().then_some(atlas.as_path()),
+            widths.is_file().then_some(widths.as_path()),
+            params.out_dir.as_deref(),
+            params.max_samples,
+        )?
+    } else if let Some(ref gt_dir) = params.gametrans_dir {
+        plan_l10n_suite(
+            &params.project_id,
+            gt_dir,
+            lang,
+            params.binary_path.as_deref(),
+            params.binary_blake3.as_deref(),
+            params.out_dir.as_deref(),
+            params.max_samples,
+        )?
+    } else {
+        return Err(CliError::InvalidArgument(
+            "plan_l10n requires either 'prepared_json_path' or 'gametrans_dir'".into(),
+        ));
+    };
+
+    if params.register_in_ledger
+        && let Some(db) = ledger
+    {
+        let scene_ids: Vec<String> = plan
+            .checkpoints
+            .iter()
+            .map(|c| c.qa_scene_id.clone())
+            .collect();
+        let bp_str = plan
+            .checkpoints
+            .first()
+            .and_then(|c| c.manifest.binary_path.as_deref())
+            .map(ToString::to_string)
+            .or_else(|| {
+                params.binary_path.as_ref().map(|p| {
+                    std::path::absolute(p)
+                        .unwrap_or_else(|_| p.clone())
+                        .to_string_lossy()
+                        .into_owned()
+                })
+            });
+        db.register_required_scenes(
+            &plan.project_id,
+            &plan.binary_blake3,
+            bp_str.as_deref(),
+            &scene_ids,
+        )?;
+    }
+
+    Ok(plan)
+}
+
+pub fn ocr_status(ocr_models_dir: Option<&Path>) -> PaddleDynamicStatus {
+    probe_paddle_dynamic(ocr_models_dir)
 }
 
 fn drain_pipe_bounded<R: Read>(mut reader: R) -> String {

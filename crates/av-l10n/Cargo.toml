@@ -1,0 +1,20 @@
+[package]
+name = "av-l10n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+av-audio.workspace = true
+av-format.workspace = true
+av-video.workspace = true
+image.workspace = true
+libloading.workspace = true
+ort.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

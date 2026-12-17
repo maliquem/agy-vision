@@ -1,5 +1,6 @@
 use crate::audit::{
-    build_gallery, check_dump, diff_golden, promote_golden, run_batch, run_scene,
+    CheckL10nParams, PlanL10nParams, build_gallery, check_dump, check_l10n, diff_golden,
+    ocr_status, plan_l10n, promote_golden, run_batch, run_scene,
 };
 use crate::ledger::QaLedger;
 use crate::{AuditProfile, CliError, Result};
@@ -137,7 +138,7 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                     "ledger_path": { "type": "string" },
                     "manifest_path": { "type": "string" },
                     "diag_out_dir": { "type": "string" },
-                    "profile": { "type": "string", "enum": ["full", "visual", "audio"] },
+                    "profile": { "type": "string", "enum": ["full", "visual", "audio", "l10n"] },
                     "exec_command": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["manifest_path"]
@@ -152,20 +153,20 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                     "ledger_path": { "type": "string" },
                     "manifests": { "type": "array", "items": { "type": "string" } },
                     "diag_out_dir": { "type": "string" },
-                    "profile": { "type": "string", "enum": ["full", "visual", "audio"] }
+                    "profile": { "type": "string", "enum": ["full", "visual", "audio", "l10n"] }
                 },
                 "required": ["manifests"]
             }
         }),
         json!({
             "name": "av_check_dump",
-            "description": "Stateless QA audit of a single dump manifest (video + audio + 2x2 diagnostic PNGs).",
+            "description": "Stateless QA audit of a single dump manifest (video + audio + l10n + 2x2 diagnostic PNGs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "manifest_path": { "type": "string" },
                     "diag_out_dir": { "type": "string" },
-                    "profile": { "type": "string", "enum": ["full", "visual", "audio"] }
+                    "profile": { "type": "string", "enum": ["full", "visual", "audio", "l10n"] }
                 },
                 "required": ["manifest_path"]
             }
@@ -213,18 +214,79 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                 "required": ["project_id", "output_html"]
             }
         }),
+        json!({
+            "name": "av_check_l10n",
+            "description": "Runs deterministic localization QA (7 L10N_* rules + optional dynamic PaddleOCR + 2x2 diagnostic PNGs) on a manifest or direct .png/.rqabuf image.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "manifest_path": { "type": "string" },
+                    "image_path": { "type": "string" },
+                    "target_lang": { "type": "string" },
+                    "source_lang": { "type": "string" },
+                    "prepared_json_path": { "type": "string" },
+                    "scene_id": { "type": "string" },
+                    "line_id": { "type": "string" },
+                    "page_index": { "type": "integer" },
+                    "expected_text": { "type": "string" },
+                    "source_text": { "type": "string" },
+                    "roi": { "type": "array", "items": { "type": "integer" } },
+                    "border_inset_px": { "type": "integer" },
+                    "role": { "type": "string" },
+                    "platform_alpha_mode": { "type": "string" },
+                    "reference_untranslated_path": { "type": "string" },
+                    "font_atlas_path": { "type": "string" },
+                    "font_widths_path": { "type": "string" },
+                    "source_glyph_sheets": { "type": "array", "items": { "type": "string" } },
+                    "fmv_manifest_path": { "type": "string" },
+                    "audio_wav_path": { "type": "string" },
+                    "audio_time_ms": { "type": "integer" },
+                    "allow_eastern_chars": { "type": "array", "items": { "type": "string" } },
+                    "enable_paddle_ocr": { "type": "boolean" },
+                    "ocr_models_dir": { "type": "string" },
+                    "diag_out_dir": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "av_plan_l10n",
+            "description": "Generates an anti-shortcut localization QA sampling plan from gametrans prepared JSON, writes manifest scaffolds, and registers Pending scenes in qa_ledger.redb.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ledger_path": { "type": "string" },
+                    "project_id": { "type": "string" },
+                    "prepared_json_path": { "type": "string" },
+                    "gametrans_dir": { "type": "string" },
+                    "target_lang": { "type": "string" },
+                    "binary_path": { "type": "string" },
+                    "binary_blake3": { "type": "string" },
+                    "out_dir": { "type": "string" },
+                    "max_samples": { "type": "integer" },
+                    "register_in_ledger": { "type": "boolean" }
+                },
+                "required": ["project_id"]
+            }
+        }),
+        json!({
+            "name": "av_ocr_status",
+            "description": "Probes dynamic PaddleOCR ONNX / onnxruntime.dll / CLI fallback availability.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ocr_models_dir": { "type": "string" }
+                }
+            }
+        }),
     ];
 
-    match profile {
-        AuditProfile::Full | AuditProfile::Visual => all,
-        AuditProfile::Audio => all
-            .into_iter()
-            .filter(|t| {
-                let name = t.get("name").and_then(Value::as_str).unwrap_or("");
-                !matches!(name, "av_diff_golden" | "av_promote_golden")
-            })
-            .collect(),
-    }
+    all.into_iter()
+        .filter(|t| {
+            t.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| is_tool_enabled_for_profile(name, profile))
+        })
+        .collect()
 }
 
 fn parse_profile(val: Option<&Value>, server_profile: AuditProfile) -> Result<AuditProfile> {
@@ -233,10 +295,11 @@ fn parse_profile(val: Option<&Value>, server_profile: AuditProfile) -> Result<Au
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "visual" => AuditProfile::Visual,
             "audio" => AuditProfile::Audio,
+            "l10n" => AuditProfile::L10n,
             "full" => AuditProfile::Full,
             other => {
                 return Err(CliError::InvalidArgument(format!(
-                    "invalid profile '{other}' (expected 'full', 'visual', or 'audio')"
+                    "invalid profile '{other}' (expected 'full', 'visual', 'audio', or 'l10n')"
                 )));
             }
         },
@@ -251,6 +314,7 @@ fn parse_profile(val: Option<&Value>, server_profile: AuditProfile) -> Result<Au
         AuditProfile::Full => true,
         AuditProfile::Visual => requested == AuditProfile::Visual,
         AuditProfile::Audio => requested == AuditProfile::Audio,
+        AuditProfile::L10n => requested == AuditProfile::L10n,
     };
     if !allowed {
         return Err(CliError::InvalidArgument(format!(
@@ -311,17 +375,106 @@ fn open_ledger(args: &Value, default_ledger: &Path) -> Result<QaLedger> {
     QaLedger::open(path)
 }
 
+fn parse_opt_roi(args: &Value) -> Result<Option<[u32; 4]>> {
+    let Some(val) = args.get("roi") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| CliError::InvalidArgument("argument 'roi' must be an array of 4 integers".into()))?;
+    if arr.len() != 4 {
+        return Err(CliError::InvalidArgument(format!(
+            "argument 'roi' must have 4 elements, got {}",
+            arr.len()
+        )));
+    }
+    let mut out = [0u32; 4];
+    for (i, v) in arr.iter().enumerate() {
+        let n = v.as_u64().ok_or_else(|| {
+            CliError::InvalidArgument(format!("argument 'roi[{i}]' must be a non-negative integer"))
+        })?;
+        out[i] = u32::try_from(n).map_err(|_| {
+            CliError::InvalidArgument(format!("argument 'roi[{i}]' overflows u32"))
+        })?;
+    }
+    Ok(Some(out))
+}
+
+fn parse_opt_string_array(args: &Value, key: &str) -> Result<Vec<String>> {
+    let Some(val) = args.get(key) else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| CliError::InvalidArgument(format!("argument '{key}' must be an array")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let s = item.as_str().ok_or_else(|| {
+            CliError::InvalidArgument(format!("argument '{key}[{i}]' must be a string"))
+        })?;
+        if !s.trim().is_empty() {
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_allow_eastern_chars(args: &Value) -> Result<Vec<char>> {
+    let Some(val) = args.get("allow_eastern_chars") else {
+        return Ok(Vec::new());
+    };
+    match val {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) => Ok(s.chars().collect()),
+        Value::Array(arr) => {
+            let mut out = Vec::new();
+            for (i, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    CliError::InvalidArgument(format!(
+                        "argument 'allow_eastern_chars[{i}]' must be a string"
+                    ))
+                })?;
+                out.extend(s.chars());
+            }
+            Ok(out)
+        }
+        _ => Err(CliError::InvalidArgument(
+            "argument 'allow_eastern_chars' must be a string or array of strings".into(),
+        )),
+    }
+}
+
+fn is_tool_enabled_for_profile(name: &str, profile: AuditProfile) -> bool {
+    match profile {
+        AuditProfile::Full => true,
+        AuditProfile::Visual => !matches!(name, "av_check_l10n" | "av_plan_l10n" | "av_ocr_status"),
+        AuditProfile::Audio => !matches!(
+            name,
+            "av_diff_golden"
+                | "av_promote_golden"
+                | "av_check_l10n"
+                | "av_plan_l10n"
+                | "av_ocr_status"
+        ),
+        AuditProfile::L10n => !matches!(name, "av_diff_golden" | "av_promote_golden"),
+    }
+}
+
 fn dispatch_tool(
     name: &str,
     args: &Value,
     default_profile: AuditProfile,
     default_ledger: &Path,
 ) -> Result<Value> {
-    if default_profile == AuditProfile::Audio
-        && matches!(name, "av_diff_golden" | "av_promote_golden")
-    {
+    if !is_tool_enabled_for_profile(name, default_profile) {
         return Err(CliError::NotFound(format!(
-            "tool '{name}' is not enabled under --profile audio"
+            "tool '{name}' is not enabled under --profile {default_profile:?}"
         )));
     }
 
@@ -394,6 +547,87 @@ fn dispatch_tool(
             let bin_path = opt_str(args, "binary_path").map(Path::new);
             let rep = build_gallery(&ledger, project_id, out_html, bin_path)?;
             Ok(serde_json::to_value(rep)?)
+        }
+        "av_check_l10n" => {
+            let params = CheckL10nParams {
+                manifest_path: opt_str(args, "manifest_path").map(PathBuf::from),
+                image_path: opt_str(args, "image_path").map(PathBuf::from),
+                target_lang: opt_str(args, "target_lang").map(ToString::to_string),
+                source_lang: opt_str(args, "source_lang").map(ToString::to_string),
+                prepared_json_path: opt_str(args, "prepared_json_path").map(PathBuf::from),
+                scene_id: opt_str(args, "scene_id").map(ToString::to_string),
+                line_id: opt_str(args, "line_id").map(ToString::to_string),
+                page_index: args
+                    .get("page_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0),
+                expected_text: opt_str(args, "expected_text").map(ToString::to_string),
+                source_text: opt_str(args, "source_text").map(ToString::to_string),
+                roi: parse_opt_roi(args)?,
+                border_inset_px: args
+                    .get("border_inset_px")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(2),
+                role: opt_str(args, "role").map(ToString::to_string),
+                platform_alpha_mode: opt_str(args, "platform_alpha_mode").map(ToString::to_string),
+                reference_untranslated_path: opt_str(args, "reference_untranslated_path")
+                    .map(PathBuf::from),
+                font_atlas_path: opt_str(args, "font_atlas_path").map(PathBuf::from),
+                font_widths_path: opt_str(args, "font_widths_path").map(PathBuf::from),
+                source_glyph_sheets: parse_opt_string_array(args, "source_glyph_sheets")?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect(),
+                fmv_manifest_path: opt_str(args, "fmv_manifest_path").map(PathBuf::from),
+                audio_wav_path: opt_str(args, "audio_wav_path").map(PathBuf::from),
+                audio_time_ms: args.get("audio_time_ms").and_then(Value::as_u64),
+                allow_eastern_chars: parse_allow_eastern_chars(args)?,
+                enable_paddle_ocr: args
+                    .get("enable_paddle_ocr")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                ocr_models_dir: opt_str(args, "ocr_models_dir").map(PathBuf::from),
+                diag_out_dir: opt_str(args, "diag_out_dir").map(PathBuf::from),
+            };
+            let rep = check_l10n(&params)?;
+            Ok(serde_json::to_value(rep)?)
+        }
+        "av_plan_l10n" => {
+            let register_in_ledger = args
+                .get("register_in_ledger")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let ledger = if register_in_ledger {
+                Some(open_ledger(args, default_ledger)?)
+            } else {
+                None
+            };
+            let params = PlanL10nParams {
+                project_id: req_str(args, "project_id")?.to_string(),
+                prepared_json_path: opt_str(args, "prepared_json_path").map(PathBuf::from),
+                gametrans_dir: opt_str(args, "gametrans_dir").map(PathBuf::from),
+                target_lang: opt_str(args, "target_lang")
+                    .unwrap_or("pt-BR")
+                    .to_string(),
+                binary_path: opt_str(args, "binary_path").map(PathBuf::from),
+                binary_blake3: opt_str(args, "binary_blake3").map(ToString::to_string),
+                out_dir: opt_str(args, "out_dir").map(PathBuf::from),
+                max_samples: args
+                    .get("max_samples")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(24),
+                register_in_ledger,
+            };
+            let plan = plan_l10n(ledger.as_ref(), &params)?;
+            Ok(serde_json::to_value(plan)?)
+        }
+        "av_ocr_status" => {
+            let models_dir = opt_str(args, "ocr_models_dir").map(Path::new);
+            let status = ocr_status(models_dir);
+            Ok(serde_json::to_value(status)?)
         }
         other => Err(CliError::NotFound(format!("unknown MCP tool '{other}'"))),
     }
