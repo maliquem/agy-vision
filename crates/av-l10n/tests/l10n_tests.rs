@@ -680,11 +680,19 @@ fn paddle_dynamic_pure_helpers_and_probe() {
             probs[y * pw + x] = 0.92;
         }
     }
+    // Short 2x6 column: vertical by its kernel, though its grown box (44x80) is not 2:1.
+    for y in 1..7 {
+        for x in 12..14 {
+            probs[y * pw + x] = 0.92;
+        }
+    }
     let db_boxes = extract_boxes_from_dbnet_map(&probs, pw, ph, 160, 80, 0.3);
-    assert_eq!(db_boxes.len(), 1);
+    assert_eq!(db_boxes.len(), 2);
     // 6x3 kernel grows 1.5 map px per side (unclip 1.5) -> 9x6, at 10x scale
-    let b = &db_boxes[0];
+    let b = db_boxes.iter().find(|b| !b.vertical).unwrap();
     assert_eq!((b.x, b.y, b.width, b.height), (25, 5, 90, 60));
+    let col = db_boxes.iter().find(|b| b.vertical).unwrap();
+    assert_eq!((col.x, col.y, col.width, col.height), (108, 0, 44, 80));
 
     // 4. ctc_greedy_decode (blank=0, collapse repeats)
     let dict = vec!["A".to_string(), "B".to_string(), "C".to_string()];
