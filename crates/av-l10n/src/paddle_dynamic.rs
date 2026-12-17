@@ -445,6 +445,9 @@ pub fn probe_paddle_dynamic(models_dir_override: Option<&Path>) -> PaddleDynamic
     }
 }
 
+/// DBNet predicts a shrunk text kernel; PaddleOCR grows it back by `area * ratio / perimeter`.
+const DBNET_UNCLIP_RATIO: f32 = 1.5;
+
 /// Extracts candidate text boxes from a DBNet probability map `[ph * pw]`.
 pub fn extract_boxes_from_dbnet_map(
     probs: &[f32],
@@ -505,10 +508,13 @@ pub fn extract_boxes_from_dbnet_map(
                 continue;
             }
 
-            let px0 = min_x.saturating_sub(1) as f32;
-            let py0 = min_y.saturating_sub(1) as f32;
-            let px1 = ((max_x + 2).min(pw)) as f32;
-            let py1 = ((max_y + 2).min(ph)) as f32;
+            let kw = (max_x - min_x + 1) as f32;
+            let kh = (max_y - min_y + 1) as f32;
+            let grow = kw * kh * DBNET_UNCLIP_RATIO / (2.0 * (kw + kh));
+            let px0 = min_x as f32 - grow;
+            let py0 = min_y as f32 - grow;
+            let px1 = (max_x + 1) as f32 + grow;
+            let py1 = (max_y + 1) as f32 + grow;
 
             let sx_scale = orig_w as f32 / pw as f32;
             let sy_scale = orig_h as f32 / ph as f32;
@@ -523,14 +529,14 @@ pub fn extract_boxes_from_dbnet_map(
                 continue;
             }
 
-            let area_prob = ((max_x - min_x + 1) * (max_y - min_y + 1)).max(1) as f32;
-            let fg_ratio = (count as f32 / area_prob).clamp(0.0, 1.0);
+            let fg_ratio = (count as f32 / (kw * kh)).clamp(0.0, 1.0);
             boxes.push(TextCandidateBox {
                 x: x0,
                 y: y0,
                 width: bw,
                 height: bh,
-                vertical: bh > bw.saturating_mul(2) && bh >= 24,
+                // Aspect of the kernel: growing evens out the sides and would hide 2-char columns.
+                vertical: kh * sy_scale > 2.0 * kw * sx_scale && bh >= 24,
                 edge_density: fg_ratio,
                 foreground_ratio: fg_ratio,
             });

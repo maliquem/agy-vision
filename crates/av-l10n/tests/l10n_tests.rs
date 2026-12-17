@@ -682,7 +682,9 @@ fn paddle_dynamic_pure_helpers_and_probe() {
     }
     let db_boxes = extract_boxes_from_dbnet_map(&probs, pw, ph, 160, 80, 0.3);
     assert_eq!(db_boxes.len(), 1);
-    assert!(db_boxes[0].width >= 40 && db_boxes[0].height >= 20);
+    // 6x3 kernel grows 1.5 map px per side (unclip 1.5) -> 9x6, at 10x scale
+    let b = &db_boxes[0];
+    assert_eq!((b.x, b.y, b.width, b.height), (25, 5, 90, 60));
 
     // 4. ctc_greedy_decode (blank=0, collapse repeats)
     let dict = vec!["A".to_string(), "B".to_string(), "C".to_string()];
