@@ -1,0 +1,15 @@
+[package]
+name = "av-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+av-format.workspace = true
+hound.workspace = true
+realfft.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

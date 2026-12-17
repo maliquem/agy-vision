@@ -1,0 +1,561 @@
+use crate::{CliError, Result};
+use av_format::resolve_binary_blake3;
+use redb::{Database, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SCENE_TABLE: TableDefinition<(&str, &str, &str), &[u8]> =
+    TableDefinition::new("scene_records");
+const PROJECT_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("project_meta");
+const GOLDEN_TABLE: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("golden_records");
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneStatus {
+    Pending,
+    Passed,
+    Failed,
+    Stale,
+    Waived { reason: String, waived_by: String },
+}
+
+impl SceneStatus {
+    pub fn is_gallery_passing(&self) -> bool {
+        matches!(self, Self::Passed | Self::Waived { .. })
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Passed => "Passed",
+            Self::Failed => "Failed",
+            Self::Stale => "Stale",
+            Self::Waived { .. } => "Waived",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SceneRecord {
+    pub project_id: String,
+    pub binary_blake3: String,
+    pub scene_id: String,
+    pub status: SceneStatus,
+    pub manifest_path: Option<String>,
+    pub summary: String,
+    pub failed_rules: Vec<String>,
+    pub diagnostics: Vec<String>,
+    pub updated_at_epoch_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectMeta {
+    pub project_id: String,
+    pub latest_binary_blake3: String,
+    pub binary_path: Option<String>,
+    pub required_scenes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoldenRecord {
+    pub project_id: String,
+    pub scene_id: String,
+    pub binary_blake3: String,
+    pub final_buffer_path: String,
+    pub final_buffer_blake3: String,
+    pub promoted_at_epoch_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuiteStatus {
+    pub project_id: String,
+    pub binary_blake3: String,
+    pub binary_path: Option<String>,
+    pub ready_for_gallery: bool,
+    pub blocking_scenes: Vec<String>,
+    pub scenes: Vec<SceneRecord>,
+}
+
+fn now_epoch_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn short_hash(hash: &str) -> String {
+    hash.chars().take(12).collect()
+}
+
+fn sync_project_binary_in_txn(
+    meta_table: &mut redb::Table<'_, &str, &[u8]>,
+    scene_table: &mut redb::Table<'_, (&str, &str, &str), &[u8]>,
+    project_id: &str,
+    binary_blake3: &str,
+    binary_path: Option<&str>,
+) -> Result<(ProjectMeta, bool)> {
+    let existing_meta: Option<ProjectMeta> = match meta_table.get(project_id)? {
+        Some(guard) => Some(postcard::from_bytes(guard.value())?),
+        None => None,
+    };
+
+    let mut transitioned_stale = false;
+    let meta = match existing_meta {
+        Some(mut m) => {
+            if let Some(bp) = binary_path {
+                m.binary_path = Some(bp.to_string());
+            }
+            if m.latest_binary_blake3 != binary_blake3 {
+                transitioned_stale = true;
+                let mut to_stale: Vec<(String, String, SceneRecord)> = Vec::new();
+                for entry in scene_table.iter()? {
+                    let (k, v) = entry?;
+                    let (p, h, s) = k.value();
+                    if p == project_id && h != binary_blake3 {
+                        let mut rec: SceneRecord = postcard::from_bytes(v.value())?;
+                        if rec.status != SceneStatus::Stale {
+                            rec.status = SceneStatus::Stale;
+                            rec.updated_at_epoch_s = now_epoch_s();
+                            to_stale.push((h.to_string(), s.to_string(), rec));
+                        }
+                    }
+                }
+                for (old_h, scene_id, rec) in to_stale {
+                    let bytes = postcard::to_stdvec(&rec)?;
+                    scene_table.insert(
+                        (project_id, old_h.as_str(), scene_id.as_str()),
+                        bytes.as_slice(),
+                    )?;
+                }
+
+                let ts = now_epoch_s();
+                let prev_short = short_hash(&m.latest_binary_blake3);
+                let next_short = short_hash(binary_blake3);
+                for scene_id in &m.required_scenes {
+                    let exists = scene_table
+                        .get((project_id, binary_blake3, scene_id.as_str()))?
+                        .is_some();
+                    if !exists {
+                        let stale_rec = SceneRecord {
+                            project_id: project_id.to_string(),
+                            binary_blake3: binary_blake3.to_string(),
+                            scene_id: scene_id.clone(),
+                            status: SceneStatus::Stale,
+                            manifest_path: None,
+                            summary: format!(
+                                "Marked Stale after binary BLAKE3 changed from {prev_short} to {next_short}"
+                            ),
+                            failed_rules: Vec::new(),
+                            diagnostics: Vec::new(),
+                            updated_at_epoch_s: ts,
+                        };
+                        let bytes = postcard::to_stdvec(&stale_rec)?;
+                        scene_table.insert(
+                            (project_id, binary_blake3, scene_id.as_str()),
+                            bytes.as_slice(),
+                        )?;
+                    }
+                }
+                m.latest_binary_blake3 = binary_blake3.to_string();
+            }
+            m
+        }
+        None => ProjectMeta {
+            project_id: project_id.to_string(),
+            latest_binary_blake3: binary_blake3.to_string(),
+            binary_path: binary_path.map(ToString::to_string),
+            required_scenes: Vec::new(),
+        },
+    };
+
+    let bytes = postcard::to_stdvec(&meta)?;
+    meta_table.insert(project_id, bytes.as_slice())?;
+    Ok((meta, transitioned_stale))
+}
+
+pub struct QaLedger {
+    db: Database,
+}
+
+impl QaLedger {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let db = Database::create(path)?;
+        let write_txn = db.begin_write()?;
+        {
+            let _ = write_txn.open_table(SCENE_TABLE)?;
+            let _ = write_txn.open_table(PROJECT_META_TABLE)?;
+            let _ = write_txn.open_table(GOLDEN_TABLE)?;
+        }
+        write_txn.commit()?;
+        Ok(Self { db })
+    }
+
+    /// Synchronizes the project's active `binary_blake3`. If the binary hash changed relative to
+    /// the previously recorded hash, all earlier scene records for this project are transitioned
+    /// to `Stale`, and all known required scenes are seeded as `Stale` under the new hash until
+    /// re-executed on the new binary.
+    pub fn sync_project_binary(
+        &self,
+        project_id: &str,
+        binary_blake3: &str,
+        binary_path: Option<&str>,
+    ) -> Result<bool> {
+        let write_txn = self.db.begin_write()?;
+        let transitioned_stale;
+        {
+            let mut meta_table = write_txn.open_table(PROJECT_META_TABLE)?;
+            let mut scene_table = write_txn.open_table(SCENE_TABLE)?;
+            let (_, stale) = sync_project_binary_in_txn(
+                &mut meta_table,
+                &mut scene_table,
+                project_id,
+                binary_blake3,
+                binary_path,
+            )?;
+            transitioned_stale = stale;
+        }
+        write_txn.commit()?;
+        Ok(transitioned_stale)
+    }
+
+    /// Registers scenes as required for `project_id` (new scenes start as `Pending`).
+    pub fn register_required_scenes(
+        &self,
+        project_id: &str,
+        binary_blake3: &str,
+        binary_path: Option<&str>,
+        scene_ids: &[String],
+    ) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut meta_table = write_txn.open_table(PROJECT_META_TABLE)?;
+            let mut scene_table = write_txn.open_table(SCENE_TABLE)?;
+            let (mut meta, _) = sync_project_binary_in_txn(
+                &mut meta_table,
+                &mut scene_table,
+                project_id,
+                binary_blake3,
+                binary_path,
+            )?;
+            let mut known: BTreeSet<String> = meta.required_scenes.iter().cloned().collect();
+            let ts = now_epoch_s();
+            for scene_id in scene_ids {
+                if known.insert(scene_id.clone()) {
+                    meta.required_scenes.push(scene_id.clone());
+                }
+                if scene_table
+                    .get((project_id, binary_blake3, scene_id.as_str()))?
+                    .is_none()
+                {
+                    let rec = SceneRecord {
+                        project_id: project_id.to_string(),
+                        binary_blake3: binary_blake3.to_string(),
+                        scene_id: scene_id.clone(),
+                        status: SceneStatus::Pending,
+                        manifest_path: None,
+                        summary: "Registered as Pending".into(),
+                        failed_rules: Vec::new(),
+                        diagnostics: Vec::new(),
+                        updated_at_epoch_s: ts,
+                    };
+                    let bytes = postcard::to_stdvec(&rec)?;
+                    scene_table.insert(
+                        (project_id, binary_blake3, scene_id.as_str()),
+                        bytes.as_slice(),
+                    )?;
+                }
+            }
+            let meta_bytes = postcard::to_stdvec(&meta)?;
+            meta_table.insert(project_id, meta_bytes.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Records the execution outcome (`Passed` or `Failed`) for `(project_id, binary_blake3, scene_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_scene_result(
+        &self,
+        project_id: &str,
+        binary_blake3: &str,
+        binary_path: Option<&str>,
+        scene_id: &str,
+        passed: bool,
+        manifest_path: Option<&str>,
+        summary: String,
+        failed_rules: Vec<String>,
+        diagnostics: Vec<String>,
+    ) -> Result<SceneRecord> {
+        let rec = SceneRecord {
+            project_id: project_id.to_string(),
+            binary_blake3: binary_blake3.to_string(),
+            scene_id: scene_id.to_string(),
+            status: if passed {
+                SceneStatus::Passed
+            } else {
+                SceneStatus::Failed
+            },
+            manifest_path: manifest_path.map(ToString::to_string),
+            summary,
+            failed_rules,
+            diagnostics,
+            updated_at_epoch_s: now_epoch_s(),
+        };
+
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut meta_table = write_txn.open_table(PROJECT_META_TABLE)?;
+            let mut scene_table = write_txn.open_table(SCENE_TABLE)?;
+            let (mut meta, _) = sync_project_binary_in_txn(
+                &mut meta_table,
+                &mut scene_table,
+                project_id,
+                binary_blake3,
+                binary_path,
+            )?;
+            if !meta.required_scenes.iter().any(|s| s == scene_id) {
+                meta.required_scenes.push(scene_id.to_string());
+                let meta_bytes = postcard::to_stdvec(&meta)?;
+                meta_table.insert(project_id, meta_bytes.as_slice())?;
+            }
+            let bytes = postcard::to_stdvec(&rec)?;
+            scene_table.insert((project_id, binary_blake3, scene_id), bytes.as_slice())?;
+        }
+        write_txn.commit()?;
+        Ok(rec)
+    }
+
+    /// Grants an explicit waiver ONLY for a `Failed` scene under the active `binary_blake3`.
+    /// `Stale` and `Pending` scenes can NEVER be waived; they must be executed on the current binary.
+    pub fn waive_scene(
+        &self,
+        project_id: &str,
+        scene_id: &str,
+        reason: &str,
+        waived_by: &str,
+    ) -> Result<SceneRecord> {
+        if reason.trim().is_empty() {
+            return Err(CliError::WaiverForbidden(
+                "waiver reason must not be empty".into(),
+            ));
+        }
+        if waived_by.trim().is_empty() {
+            return Err(CliError::WaiverForbidden(
+                "waived_by must not be empty".into(),
+            ));
+        }
+        // Revalidate on-disk binary hash before waiving so stale binaries are rejected immediately.
+        let current_meta = self.get_project_meta(project_id)?;
+        if let Some(ref bp_str) = current_meta.binary_path {
+            let bp = Path::new(bp_str);
+            if bp.is_file() {
+                let real_hash = resolve_binary_blake3(Some(bp), None)?;
+                self.sync_project_binary(project_id, &real_hash, Some(bp_str))?;
+            }
+        }
+
+        let write_txn = self.db.begin_write()?;
+        let updated: SceneRecord;
+        {
+            let meta_table = write_txn.open_table(PROJECT_META_TABLE)?;
+            let mut scene_table = write_txn.open_table(SCENE_TABLE)?;
+
+            let meta: ProjectMeta = {
+                let guard = meta_table
+                    .get(project_id)?
+                    .ok_or_else(|| CliError::NotFound(format!("project '{project_id}'")))?;
+                postcard::from_bytes(guard.value())?
+            };
+            let key = (project_id, meta.latest_binary_blake3.as_str(), scene_id);
+            let mut rec: SceneRecord = {
+                let guard = scene_table.get(key)?.ok_or_else(|| {
+                    CliError::NotFound(format!(
+                        "scene '{scene_id}' not found for project '{project_id}'"
+                    ))
+                })?;
+                postcard::from_bytes(guard.value())?
+            };
+
+            match rec.status {
+                SceneStatus::Failed | SceneStatus::Waived { .. } => {
+                    rec.status = SceneStatus::Waived {
+                        reason: reason.to_string(),
+                        waived_by: waived_by.to_string(),
+                    };
+                    rec.updated_at_epoch_s = now_epoch_s();
+                    let bytes = postcard::to_stdvec(&rec)?;
+                    scene_table.insert(key, bytes.as_slice())?;
+                    updated = rec;
+                }
+                SceneStatus::Stale => {
+                    return Err(CliError::WaiverForbidden(format!(
+                        "scene '{scene_id}' is Stale; waivers are forbidden for Stale scenes — re-run on current binary"
+                    )));
+                }
+                SceneStatus::Pending => {
+                    return Err(CliError::WaiverForbidden(format!(
+                        "scene '{scene_id}' is Pending; execute the scene before waiving"
+                    )));
+                }
+                SceneStatus::Passed => {
+                    return Err(CliError::WaiverForbidden(format!(
+                        "scene '{scene_id}' already Passed"
+                    )));
+                }
+            }
+        }
+        write_txn.commit()?;
+        Ok(updated)
+    }
+
+    /// Revalidates `binary_blake3` on disk (when a binary path exists) and returns full suite status.
+    pub fn suite_status(
+        &self,
+        project_id: &str,
+        binary_path_override: Option<&Path>,
+    ) -> Result<SuiteStatus> {
+        let meta = self.get_project_meta(project_id)?;
+
+        if let Some(bp) = binary_path_override
+            && !bp.is_file()
+        {
+            return Err(CliError::NotFound(format!(
+                "binary_path override does not exist: {}",
+                bp.display()
+            )));
+        }
+
+        // Revalidate actual on-disk binary hash whenever binary_path exists
+        let effective_bin_path: Option<PathBuf> = binary_path_override
+            .map(Path::to_path_buf)
+            .or_else(|| meta.binary_path.as_deref().map(PathBuf::from));
+
+        if let Some(ref bp) = effective_bin_path
+            && bp.is_file()
+        {
+            let real_hash = resolve_binary_blake3(Some(bp.as_path()), None)?;
+            let bp_str = bp.to_string_lossy().into_owned();
+            self.sync_project_binary(project_id, &real_hash, Some(&bp_str))?;
+        }
+
+        let meta = self.get_project_meta(project_id)?;
+        let read_txn = self.db.begin_read()?;
+        let scene_table = read_txn.open_table(SCENE_TABLE)?;
+
+        let mut scenes = Vec::new();
+        let mut blocking_scenes = Vec::new();
+
+        for scene_id in &meta.required_scenes {
+            let rec = match scene_table.get((
+                project_id,
+                meta.latest_binary_blake3.as_str(),
+                scene_id.as_str(),
+            ))? {
+                Some(guard) => postcard::from_bytes::<SceneRecord>(guard.value())?,
+                None => SceneRecord {
+                    project_id: project_id.to_string(),
+                    binary_blake3: meta.latest_binary_blake3.clone(),
+                    scene_id: scene_id.clone(),
+                    status: SceneStatus::Pending,
+                    manifest_path: None,
+                    summary: "No run recorded for current binary".into(),
+                    failed_rules: Vec::new(),
+                    diagnostics: Vec::new(),
+                    updated_at_epoch_s: 0,
+                },
+            };
+            if !rec.status.is_gallery_passing() {
+                blocking_scenes.push(format!("{} ({})", rec.scene_id, rec.status.label()));
+            }
+            scenes.push(rec);
+        }
+
+        let ready_for_gallery = !scenes.is_empty() && blocking_scenes.is_empty();
+        Ok(SuiteStatus {
+            project_id: meta.project_id,
+            binary_blake3: meta.latest_binary_blake3,
+            binary_path: meta.binary_path,
+            ready_for_gallery,
+            blocking_scenes,
+            scenes,
+        })
+    }
+
+    /// Anti-shortcut gallery gate: refuses gallery generation if any required scene is
+    /// `Pending`, `Stale`, or `Failed` (without explicit waiver), after revalidating on-disk hash.
+    pub fn verify_gallery_gate(
+        &self,
+        project_id: &str,
+        binary_path_override: Option<&Path>,
+    ) -> Result<SuiteStatus> {
+        let status = self.suite_status(project_id, binary_path_override)?;
+        if status.scenes.is_empty() {
+            return Err(CliError::GalleryBlocked(format!(
+                "project '{project_id}' has no recorded scenes"
+            )));
+        }
+        if !status.ready_for_gallery {
+            return Err(CliError::GalleryBlocked(format!(
+                "cannot build gallery for '{}' (binary {}): blocking scenes: {}",
+                project_id,
+                short_hash(&status.binary_blake3),
+                status.blocking_scenes.join(", ")
+            )));
+        }
+        Ok(status)
+    }
+
+    pub fn get_project_meta(&self, project_id: &str) -> Result<ProjectMeta> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(PROJECT_META_TABLE)?;
+        let guard = table
+            .get(project_id)?
+            .ok_or_else(|| CliError::NotFound(format!("project '{project_id}' not found")))?;
+        Ok(postcard::from_bytes(guard.value())?)
+    }
+
+    pub fn list_records_for_project(&self, project_id: &str) -> Result<Vec<SceneRecord>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(SCENE_TABLE)?;
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            if k.value().0 == project_id {
+                out.push(postcard::from_bytes(v.value())?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn promote_golden(&self, record: &GoldenRecord) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(GOLDEN_TABLE)?;
+            let bytes = postcard::to_stdvec(record)?;
+            table.insert(
+                (record.project_id.as_str(), record.scene_id.as_str()),
+                bytes.as_slice(),
+            )?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    pub fn get_golden(&self, project_id: &str, scene_id: &str) -> Result<GoldenRecord> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(GOLDEN_TABLE)?;
+        let guard = table.get((project_id, scene_id))?.ok_or_else(|| {
+            CliError::NotFound(format!(
+                "no golden promoted for ({project_id}, {scene_id})"
+            ))
+        })?;
+        Ok(postcard::from_bytes(guard.value())?)
+    }
+}

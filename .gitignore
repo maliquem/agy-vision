@@ -1,3 +1,10 @@
+# Rust / Build
+/target
+
+# QA Ledger & Temp Artifacts
+**/*.redb
+**/*.tmp
+
 # OS / Editor
 .DS_Store
 Thumbs.db

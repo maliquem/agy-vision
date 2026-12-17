@@ -1,0 +1,15 @@
+[package]
+name = "av-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+av-format.workspace = true
+image.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
