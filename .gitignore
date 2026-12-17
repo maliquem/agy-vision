@@ -1,0 +1,11 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Env / Logs / Scratch
+.env
+.env.*
+*.log
+scratch/
