@@ -1,6 +1,6 @@
 use av_cli::audit::{
-    CheckL10nParams, PlanL10nParams, build_gallery, check_dump, check_l10n, diff_golden, ocr_status,
-    plan_l10n, promote_golden, run_batch, run_scene,
+    CheckL10nParams, PlanL10nParams, build_gallery, check_dump, diff_golden, plan_l10n,
+    promote_golden, run_batch, run_scene,
 };
 use av_cli::ledger::QaLedger;
 use av_cli::{AuditProfile, CliError, Result, mcp};
@@ -345,9 +345,9 @@ fn run() -> Result<bool> {
                 ocr_models_dir: a.ocr_models_dir,
                 diag_out_dir: a.out_dir,
             };
-            let report = check_l10n(&params)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(report.passed)
+            let (passed, val) = av_cli::audit::check_l10n_json(&params)?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+            Ok(passed)
         }
         Commands::PlanL10n {
             ledger,
@@ -382,8 +382,8 @@ fn run() -> Result<bool> {
             Ok(true)
         }
         Commands::OcrStatus { ocr_models_dir } => {
-            let status = ocr_status(ocr_models_dir.as_deref());
-            println!("{}", serde_json::to_string_pretty(&status)?);
+            let val = av_cli::audit::ocr_status_json(ocr_models_dir.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
             Ok(true)
         }
         Commands::Mcp { profile, ledger } => {

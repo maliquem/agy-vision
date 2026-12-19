@@ -18,6 +18,69 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoutingHint {
+    pub model_id: String,
+    pub subagent_model: String,
+    pub tier: String,
+    pub reason: String,
+}
+
+pub fn recommend_model_for_failed_rules(failed_rules: &[String]) -> ModelRoutingHint {
+    if failed_rules.is_empty() {
+        return ModelRoutingHint {
+            model_id: "gemini-helium-medium".into(),
+            subagent_model: "flash".into(),
+            tier: "T0_QA_CLEAN".into(),
+            reason: "Deterministic agy-vision QA passed; inspection and reporting stay on Helium Medium (flash).".into(),
+        };
+    }
+    if failed_rules
+        .iter()
+        .any(|r| r.starts_with("VIS_") || r.starts_with("AUD_"))
+    {
+        return ModelRoutingHint {
+            model_id: "gemini-4-neon-xhigh".into(),
+            subagent_model: "Gemini Neon (XHigh)".into(),
+            tier: "T3_CRITICAL_SYSTEMS".into(),
+            reason: "Deterministic GPU/Vulkan/SPU2 rule failed; escalate root-cause fix to Neon XHigh.".into(),
+        };
+    }
+    let has_text_rewrite_l10n = failed_rules.iter().any(|r| {
+        matches!(
+            r.as_str(),
+            "L10N_UNTRANSLATED_SOURCE"
+                | "L10N_EXPECTED_TEXT_MISMATCH"
+                | "L10N_BOX_OVERFLOW_CLIP"
+                | "L10N_LINE_OVERLAP_EMPTY"
+        )
+    });
+    if has_text_rewrite_l10n {
+        return ModelRoutingHint {
+            model_id: "gemini-helium-high".into(),
+            subagent_model: "Gemini Helium (High)".into(),
+            tier: "L10N_GENERAL".into(),
+            reason: "Localization text/overflow failure; fix or tighten with Helium High (escalate to gemini-4-neon-high on key scenes/poetry).".into(),
+        };
+    }
+    ModelRoutingHint {
+        model_id: "gemini-4-hydrogen-high".into(),
+        subagent_model: "Gemini Hydrogen (High)".into(),
+        tier: "T1_ENGINEERING".into(),
+        reason: "Font atlas, TIM/TM2 alpha, or FMV sync failure; fix codec/hook with Hydrogen High (or gemini-helium-xhigh for full inserir-iso repack).".into(),
+    }
+}
+
+pub fn recommend_model_for_l10n_report(rep: &L10nAuditReport) -> ModelRoutingHint {
+    let failed: Vec<String> = rep
+        .findings
+        .iter()
+        .filter(|f| !f.passed)
+        .map(|f| f.rule_id.clone())
+        .collect();
+    recommend_model_for_failed_rules(&failed)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DumpAuditReport {
     pub project_id: String,
@@ -33,6 +96,7 @@ pub struct DumpAuditReport {
     pub l10n: Option<L10nAuditReport>,
     pub failed_rules: Vec<String>,
     pub diagnostics: Vec<PathBuf>,
+    pub recommended_model: ModelRoutingHint,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +106,7 @@ pub struct BatchAuditReport {
     pub passed_count: usize,
     pub failed_count: usize,
     pub scenes: Vec<DumpAuditReport>,
+    pub recommended_model: ModelRoutingHint,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +200,7 @@ pub fn check_dump(
     }
 
     let passed = failed_rules.is_empty();
+    let recommended_model = recommend_model_for_failed_rules(&failed_rules);
 
     Ok(DumpAuditReport {
         project_id: manifest.project_id,
@@ -149,6 +215,7 @@ pub fn check_dump(
         l10n,
         failed_rules,
         diagnostics,
+        recommended_model,
     })
 }
 
@@ -316,8 +383,35 @@ pub fn plan_l10n(ledger: Option<&QaLedger>, params: &PlanL10nParams) -> Result<L
     Ok(plan)
 }
 
+pub fn check_l10n_json(params: &CheckL10nParams) -> Result<(bool, serde_json::Value)> {
+    let rep = check_l10n(params)?;
+    let passed = rep.passed;
+    let hint = recommend_model_for_l10n_report(&rep);
+    let mut val = serde_json::to_value(rep)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("recommended_model".into(), serde_json::to_value(hint)?);
+    }
+    Ok((passed, val))
+}
+
 pub fn ocr_status(ocr_models_dir: Option<&Path>) -> PaddleDynamicStatus {
     probe_paddle_dynamic(ocr_models_dir)
+}
+
+pub fn ocr_status_json(ocr_models_dir: Option<&Path>) -> Result<serde_json::Value> {
+    let status = ocr_status(ocr_models_dir);
+    let mut val = serde_json::to_value(status)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "recommended_qa_model".into(),
+            serde_json::json!({
+                "model_id": "gemini-helium-medium",
+                "subagent_model": "flash",
+                "tier": "T0_QA_CLEAN"
+            }),
+        );
+    }
+    Ok(val)
 }
 
 fn drain_pipe_bounded<R: Read>(mut reader: R) -> String {
@@ -510,12 +604,18 @@ pub fn run_batch(
 
     let passed_count = scenes.iter().filter(|s| s.passed).count();
     let failed_count = scenes.len() - passed_count;
+    let all_failed_rules: Vec<String> = scenes
+        .iter()
+        .flat_map(|s| s.failed_rules.iter().cloned())
+        .collect();
+    let recommended_model = recommend_model_for_failed_rules(&all_failed_rules);
     Ok(BatchAuditReport {
         passed: failed_count == 0,
         total: scenes.len(),
         passed_count,
         failed_count,
         scenes,
+        recommended_model,
     })
 }
 

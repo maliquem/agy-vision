@@ -361,10 +361,19 @@ Perfis suportados via `--profile`:
 | `av_suite_status` | `project_id` | `ledger_path`, `binary_path` | Revalida o BLAKE3 do binário no disco e retorna o estado FSM das cenas em `qa_ledger.redb`. |
 | `av_run_scene` | `manifest_path` | `ledger_path`, `diag_out_dir`, `profile`, `exec_command` | Executa comando opcional, audita o manifesto, grava o resultado no ledger e retorna o relatório. |
 | `av_run_batch` | `manifests` | `ledger_path`, `diag_out_dir`, `profile` | Pré-registra e audita uma lista de manifestos no ledger. |
-| `av_check_dump` | `manifest_path` | `diag_out_dir`, `profile` | Auditoria stateless de um manifesto (vídeo, áudio e PNGs 2×2). |
+| `av_check_dump` | `manifest_path` | `diag_out_dir`, `profile` | Auditoria stateless de um manifesto (vídeo, áudio, `l10n`, PNGs 2×2 e `recommended_model` alinhado ao `model-router`). |
 | `av_diff_golden` | `manifest_path` | `ledger_path`, `project_id`, `scene_id`, `diag_out_dir` | Compara o buffer `final` atual contra o golden promovido (gera `diag_GOLDEN_DIFF_<scene>.png` em divergências). |
 | `av_promote_golden` | `manifest_path` | `ledger_path`, `project_id`, `scene_id` | Promove o buffer `final` validado como referência golden em `qa_ledger.redb`. |
 | `av_build_gallery` | `project_id`, `output_html` | `ledger_path`, `binary_path` | Revalida BLAKE3 no disco, aplica o gate anti-atalho da FSM e gera `gallery.html`. |
-| `av_check_l10n` | — (`manifest_path` ou `image_path`) | `expected_text`, `source_text`, `roi`, `prepared_json_path`, `font_widths_path`, `reference_untranslated_path`, `source_glyph_sheets`, `fmv_manifest_path`, `audio_time_ms`, `allow_eastern_chars`, `enable_paddle_ocr`, `diag_out_dir`, etc. | Executa as 7 regras `L10N_*` + PaddleOCR dinâmico opcional sobre manifesto ou `.png`/`.rqabuf` direto e gera pranchas 2×2 `diag_L10N_*.png`. |
+| `av_check_l10n` | — (`manifest_path` ou `image_path`) | `expected_text`, `source_text`, `roi`, `prepared_json_path`, `font_widths_path`, `reference_untranslated_path`, `source_glyph_sheets`, `fmv_manifest_path`, `audio_time_ms`, `allow_eastern_chars`, `enable_paddle_ocr`, `diag_out_dir`, etc. | Executa as 7 regras `L10N_*` + PaddleOCR dinâmico opcional sobre manifesto ou `.png`/`.rqabuf` direto, gera pranchas 2×2 `diag_L10N_*.png` e emite `recommended_model` (`gemini-helium-medium` quando limpo, `gemini-helium-high` / `gemini-4-hydrogen-high` em falhas `L10N_*`). |
 | `av_plan_l10n` | `project_id` | `prepared_json_path`, `gametrans_dir`, `target_lang`, `binary_path`, `binary_blake3`, `ledger_path`, `out_dir`, `max_samples`, `register_in_ledger` | Seleciona checkpoints críticos anti-atalho (100% diacríticos PT-BR, expansões, UI fixa, gráficos e FMV), grava scaffolds `manifest.json` e registra `Pending` em `qa_ledger.redb`. |
-| `av_ocr_status` | — | `ocr_models_dir` | Verifica disponibilidade dinâmica de `onnxruntime.dll`, modelos PaddleOCR v4 ONNX e fallback CLI. |
+| `av_ocr_status` | — | `ocr_models_dir` | Verifica disponibilidade dinâmica de `onnxruntime.dll`, modelos PaddleOCR v4 ONNX, fallback CLI e `recommended_qa_model` (`gemini-helium-medium` / `flash`). |
+
+### Integração com `agy-toolkit/model-router`
+
+- Execuções determinísticas de QA (`av_*`, `insert_qa_vision`) rodam com teto `gemini-helium-medium` (`subagentModel: "flash"`).
+- Os relatórios `DumpAuditReport`, `BatchAuditReport` e `av_check_l10n` incluem `recommended_model` indicando ao agente/orquestrador qual modelo usar caso precise corrigir uma reprovação:
+  - **Tudo aprovado (`T0_QA_CLEAN`)**: `gemini-helium-medium` (`flash`).
+  - **Falha de texto/overflow de localização (`L10N_GENERAL`)**: `gemini-helium-high` (`Gemini Helium (High)`, ou `gemini-4-neon-high` em cenas-chave/poemas).
+  - **Falha de atlas/alfa TIM-TM2/sincronia FMV (`T1_ENGINEERING`)**: `gemini-4-hydrogen-high` (`Gemini Hydrogen (High)`).
+  - **Falha de renderização/GPU/Vulkan/SPU2 (`T3_CRITICAL_SYSTEMS` — `VIS_*` / `AUD_*`)**: `gemini-4-neon-xhigh` (`Gemini Neon (XHigh)`).

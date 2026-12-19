@@ -1,6 +1,6 @@
 use crate::audit::{
-    CheckL10nParams, PlanL10nParams, build_gallery, check_dump, check_l10n, diff_golden,
-    ocr_status, plan_l10n, promote_golden, run_batch, run_scene,
+    CheckL10nParams, PlanL10nParams, build_gallery, check_dump, check_l10n_json, diff_golden,
+    ocr_status_json, plan_l10n, promote_golden, run_batch, run_scene,
 };
 use crate::ledger::QaLedger;
 use crate::{AuditProfile, CliError, Result};
@@ -131,7 +131,7 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
         }),
         json!({
             "name": "av_run_scene",
-            "description": "Runs visual/audio QA on a scene dump manifest, updates qa_ledger.redb, and returns structured findings.",
+            "description": "Runs visual/audio/l10n QA on a scene dump manifest (capped at Helium Medium / flash by model-router), updates qa_ledger.redb, and returns structured findings + recommended_model escalation hint.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -160,7 +160,7 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
         }),
         json!({
             "name": "av_check_dump",
-            "description": "Stateless QA audit of a single dump manifest (video + audio + l10n + 2x2 diagnostic PNGs).",
+            "description": "Stateless QA audit of a single dump manifest (video + audio + l10n + 2x2 diagnostic PNGs + model-router recommended_model hint).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -216,7 +216,7 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
         }),
         json!({
             "name": "av_check_l10n",
-            "description": "Runs deterministic localization QA (7 L10N_* rules + optional dynamic PaddleOCR + 2x2 diagnostic PNGs) on a manifest or direct .png/.rqabuf image.",
+            "description": "Runs deterministic localization QA (7 L10N_* rules + optional dynamic PaddleOCR + 2x2 diagnostic PNGs + model-router recommended_model hint) on a manifest or direct .png/.rqabuf image.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -591,8 +591,8 @@ fn dispatch_tool(
                 ocr_models_dir: opt_str(args, "ocr_models_dir").map(PathBuf::from),
                 diag_out_dir: opt_str(args, "diag_out_dir").map(PathBuf::from),
             };
-            let rep = check_l10n(&params)?;
-            Ok(serde_json::to_value(rep)?)
+            let (_passed, val) = check_l10n_json(&params)?;
+            Ok(val)
         }
         "av_plan_l10n" => {
             let register_in_ledger = args
@@ -626,8 +626,7 @@ fn dispatch_tool(
         }
         "av_ocr_status" => {
             let models_dir = opt_str(args, "ocr_models_dir").map(Path::new);
-            let status = ocr_status(models_dir);
-            Ok(serde_json::to_value(status)?)
+            ocr_status_json(models_dir)
         }
         other => Err(CliError::NotFound(format!("unknown MCP tool '{other}'"))),
     }

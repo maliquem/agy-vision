@@ -88,6 +88,8 @@ fn scenario1_clean_scene_passes_and_builds_gallery() {
 
     let rep = run_scene(&ledger, &manifest, None, AuditProfile::Full, None).unwrap();
     assert!(rep.passed, "expected clean scene to pass: {:#?}", rep);
+    assert_eq!(rep.recommended_model.model_id, "gemini-helium-medium");
+    assert_eq!(rep.recommended_model.subagent_model, "flash");
     assert!(rep.video.as_ref().unwrap().passed);
     assert!(rep.audio.as_ref().unwrap().passed);
 
@@ -143,7 +145,10 @@ fn scenario5_fsm_stale_on_binary_change_blocks_gallery_and_forbids_stale_waiver(
     // Re-run scene_a (clean) and scene_b (now failing with UI bleed) on binary v2
     assert!(run_scene(&ledger, &m_a, None, AuditProfile::Full, None).unwrap().passed);
     let m_b_fail = make_clean_scene(dir.path(), "sh1", "scene_b", &bin, true);
-    assert!(!run_scene(&ledger, &m_b_fail, None, AuditProfile::Full, None).unwrap().passed);
+    let rep_b_fail = run_scene(&ledger, &m_b_fail, None, AuditProfile::Full, None).unwrap();
+    assert!(!rep_b_fail.passed);
+    assert_eq!(rep_b_fail.recommended_model.model_id, "gemini-4-neon-xhigh");
+    assert_eq!(rep_b_fail.recommended_model.subagent_model, "Gemini Neon (XHigh)");
 
     // Still blocked because scene_b Failed without waiver
     assert!(build_gallery(&ledger, "sh1", &gal_v2, Some(&bin)).is_err());
@@ -955,4 +960,17 @@ fn cli_plan_l10n_and_check_l10n_with_relative_paths() {
         .output()
         .unwrap();
     assert_eq!(check_rel_fail.status.code(), Some(2));
+    let fail_json: Value = serde_json::from_slice(&check_rel_fail.stdout).unwrap();
+    assert_eq!(fail_json["recommended_model"]["model_id"], "gemini-helium-high");
+
+    let hint_text = av_cli::audit::recommend_model_for_failed_rules(&["L10N_BOX_OVERFLOW_CLIP".into()]);
+    assert_eq!(hint_text.model_id, "gemini-helium-high");
+    assert_eq!(hint_text.subagent_model, "Gemini Helium (High)");
+    let hint_alpha = av_cli::audit::recommend_model_for_failed_rules(&["L10N_TEXTURE_ALPHA_HALO".into()]);
+    assert_eq!(hint_alpha.model_id, "gemini-4-hydrogen-high");
+    let hint_mixed = av_cli::audit::recommend_model_for_failed_rules(&[
+        "L10N_BOX_OVERFLOW_CLIP".into(),
+        "VIS_UI_POSTFX_BLEED".into(),
+    ]);
+    assert_eq!(hint_mixed.model_id, "gemini-4-neon-xhigh");
 }
