@@ -286,11 +286,56 @@ fn measure_box_stats(img: &RgbaImage, bx: u32, by: u32, bw: u32, bh: u32) -> (f3
     (edges as f32 / total as f32, fg as f32 / total as f32)
 }
 
-pub fn validate_ort_dll(path: &Path) -> bool {
-    let Ok(lib) = (unsafe { libloading::Library::new(path) }) else {
-        return false;
+pub const REQUIRED_ORT_API_VERSION: u32 = ort::MINOR_VERSION;
+
+#[repr(C)]
+struct OrtApiBase {
+    get_api: unsafe extern "system" fn(u32) -> *const std::ffi::c_void,
+    get_version_string: unsafe extern "system" fn() -> *const std::ffi::c_char,
+}
+
+/// Validates `onnxruntime.dll` by loading it, querying `OrtGetApiBase`, reading its
+/// version string, and verifying `GetApi(ort::MINOR_VERSION)` returns non-null.
+pub fn inspect_ort_dll(path: &Path) -> std::result::Result<String, String> {
+    let lib = unsafe { libloading::Library::new(path) }
+        .map_err(|e| format!("failed to load {}: {e}", path.display()))?;
+    let get_api_base: libloading::Symbol<unsafe extern "system" fn() -> *const OrtApiBase> =
+        unsafe { lib.get(b"OrtGetApiBase\0") }.map_err(|e| {
+            format!(
+                "{} does not export OrtGetApiBase: {e}",
+                path.display()
+            )
+        })?;
+    let base = unsafe { get_api_base() };
+    if base.is_null() {
+        return Err(format!("{} OrtGetApiBase() returned null", path.display()));
+    }
+    let ver_ptr = unsafe { ((*base).get_version_string)() };
+    let ver_str = if ver_ptr.is_null() {
+        "unknown".to_string()
+    } else {
+        let s = unsafe { std::ffi::CStr::from_ptr(ver_ptr) }
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        if s.is_empty() {
+            "unknown".to_string()
+        } else {
+            s
+        }
     };
-    unsafe { lib.get::<*const ()>(b"OrtGetApiBase\0") }.is_ok()
+    let required_api = ort::MINOR_VERSION;
+    let api = unsafe { ((*base).get_api)(required_api) };
+    if api.is_null() {
+        return Err(format!(
+            "onnxruntime.dll v{ver_str} does not support required ORT C API v{required_api} (need v1.{required_api}+)"
+        ));
+    }
+    Ok(ver_str)
+}
+
+pub fn validate_ort_dll(path: &Path) -> bool {
+    inspect_ort_dll(path).is_ok()
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -374,8 +419,42 @@ fn candidate_models_dirs(models_dir_override: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-/// Probes `onnxruntime.dll` (via `libloading` checking `OrtGetApiBase\0`), PaddleOCR v4 ONNX
-/// models, and CLI fallback (`AGY_VISION_OCR_CMD` / `GAMETRANS_STAGE1_OCR_CMD`).
+fn probe_ort_candidates(
+    candidates: &[PathBuf],
+) -> (Option<PathBuf>, bool, Option<String>, Option<String>) {
+    let mut ort_dll_path = None;
+    let mut ort_dll_valid = false;
+    let mut ort_dll_version = None;
+    let mut ort_rejected_err = None;
+    for cand in candidates {
+        let looks_bare = cand == Path::new("onnxruntime.dll");
+        if !looks_bare && !cand.is_file() {
+            continue;
+        }
+        match inspect_ort_dll(cand) {
+            Ok(ver) => {
+                ort_dll_path = Some(cand.clone());
+                ort_dll_valid = true;
+                ort_dll_version = Some(ver);
+                break;
+            }
+            Err(err) => {
+                if ort_dll_path.is_none() && cand.is_file() {
+                    ort_dll_path = Some(cand.clone());
+                }
+                if ort_rejected_err.is_none()
+                    && (cand.is_file() || !err.starts_with("failed to load "))
+                {
+                    ort_rejected_err = Some(err);
+                }
+            }
+        }
+    }
+    (ort_dll_path, ort_dll_valid, ort_dll_version, ort_rejected_err)
+}
+
+/// Probes `onnxruntime.dll` (via `libloading` verifying `OrtGetApiBase().GetApi(ort::MINOR_VERSION)`),
+/// PaddleOCR v4 ONNX models, and CLI fallback (`AGY_VISION_OCR_CMD` / `GAMETRANS_STAGE1_OCR_CMD`).
 pub fn probe_paddle_dynamic(models_dir_override: Option<&Path>) -> PaddleDynamicStatus {
     let models_dir = if let Some(explicit) = models_dir_override {
         explicit.is_dir().then(|| explicit.to_path_buf())
@@ -408,21 +487,8 @@ pub fn probe_paddle_dynamic(models_dir_override: Option<&Path>) -> PaddleDynamic
     }
     dll_candidates.push(PathBuf::from("onnxruntime.dll"));
 
-    let mut ort_dll_path = None;
-    let mut ort_dll_valid = false;
-    for cand in dll_candidates {
-        let looks_bare = cand == Path::new("onnxruntime.dll");
-        if !looks_bare && !cand.is_file() {
-            continue;
-        }
-        if validate_ort_dll(&cand) {
-            ort_dll_path = Some(cand);
-            ort_dll_valid = true;
-            break;
-        } else if ort_dll_path.is_none() && cand.is_file() {
-            ort_dll_path = Some(cand);
-        }
-    }
+    let (ort_dll_path, ort_dll_valid, ort_dll_version, ort_rejected_err) =
+        probe_ort_candidates(&dll_candidates);
 
     let mut det_model_path = None;
     let mut rec_model_path = None;
@@ -469,18 +535,18 @@ pub fn probe_paddle_dynamic(models_dir_override: Option<&Path>) -> PaddleDynamic
 
     let (ready, mode, detail) =
         if ort_dll_valid && rec_model_path.is_some() && dict_path.is_some() {
+            let ver = ort_dll_version.as_deref().unwrap_or("unknown");
             if det_model_path.is_some() {
                 (
                     true,
                     "onnx_full".to_string(),
-                    "Dynamic onnxruntime.dll + PaddleOCR v4 det+rec ONNX models ready".to_string(),
+                    format!("Dynamic onnxruntime.dll v{ver} + PaddleOCR v4 det+rec ONNX models ready"),
                 )
             } else {
                 (
                     true,
                     "onnx_stage0_plus_rec".to_string(),
-                    "Dynamic onnxruntime.dll + Stage 0 detector + PaddleOCR v4 rec ONNX ready"
-                        .to_string(),
+                    format!("Dynamic onnxruntime.dll v{ver} + Stage 0 detector + PaddleOCR v4 rec ONNX ready"),
                 )
             }
         } else if let Some(ref cmd) = cli_fallback_cmd {
@@ -492,13 +558,17 @@ pub fn probe_paddle_dynamic(models_dir_override: Option<&Path>) -> PaddleDynamic
         } else {
             let mut missing = Vec::new();
             if !ort_dll_valid {
-                missing.push("onnxruntime.dll (OrtGetApiBase)");
+                if let Some(ref reason) = ort_rejected_err {
+                    missing.push(format!("onnxruntime.dll ({reason})"));
+                } else {
+                    missing.push("onnxruntime.dll (OrtGetApiBase)".to_string());
+                }
             }
             if rec_model_path.is_none() {
-                missing.push("japan_PP-OCRv4_rec_infer.onnx / ch_PP-OCRv4_rec_infer.onnx");
+                missing.push("japan_PP-OCRv4_rec_infer.onnx / ch_PP-OCRv4_rec_infer.onnx".to_string());
             }
             if dict_path.is_none() {
-                missing.push("japan_dict.txt / ppocr_keys_v1.txt");
+                missing.push("japan_dict.txt / ppocr_keys_v1.txt".to_string());
             }
             (
                 false,
@@ -1231,5 +1301,42 @@ mod tests {
             .recognize_via_cli_with_timeout(&img, None, Duration::from_millis(250))
             .unwrap_err();
         assert!(err.to_string().contains("timed out"), "got: {err}");
+    }
+
+    #[test]
+    fn inspect_ort_dll_rejects_invalid_and_captures_rejection_detail() {
+        let missing = std::env::temp_dir().join("agy_vision_missing_ort_12345.dll");
+        assert!(!validate_ort_dll(&missing));
+        assert!(inspect_ort_dll(&missing).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_dll = dir.path().join("onnxruntime.dll");
+        std::fs::write(&fake_dll, b"not-a-pe-dll").unwrap();
+        let (_path, valid, _ver, rejected) = probe_ort_candidates(&[fake_dll]);
+        assert!(!valid);
+        assert!(rejected.is_some());
+
+        #[cfg(windows)]
+        {
+            let sys_dll = Path::new(r"C:\Windows\System32\onnxruntime.dll");
+            if sys_dll.is_file() {
+                let err = inspect_ort_dll(sys_dll).unwrap_err();
+                assert!(
+                    err.contains("does not support required ORT C API"),
+                    "expected ORT C API mismatch for System32 v1.17, got: {err}"
+                );
+                assert!(!validate_ort_dll(sys_dll));
+
+                let (_p, valid, _v, rejected) =
+                    probe_ort_candidates(&[PathBuf::from("onnxruntime.dll")]);
+                assert!(!valid);
+                assert!(
+                    rejected
+                        .as_deref()
+                        .is_some_and(|r| r.contains("does not support required ORT C API")),
+                    "expected rejection detail for bare System32 onnxruntime.dll, got: {rejected:?}"
+                );
+            }
+        }
     }
 }

@@ -1186,9 +1186,9 @@ fn setup_ocr_offline_from_dir_and_mcp_validation() {
     assert!(!bad_rep.files_status.iter().find(|f| f.name == "det.onnx").unwrap().valid);
     assert!(!bad_rep.files_status.iter().find(|f| f.name == "ppocr_keys_v1.txt").unwrap().valid);
 
-    // Reject non-http(s) URLs in download mode before invoking curl
+    // Reject non-http(s) URLs in download mode before invoking curl (both model and ort_url)
     let bad_url_err = av_cli::ocr_setup::setup_ocr(&av_cli::ocr_setup::SetupOcrParams {
-        ocr_models_dir: Some(bad_target),
+        ocr_models_dir: Some(bad_target.clone()),
         download: true,
         force: true,
         det_url: Some("-Kevil".into()),
@@ -1196,6 +1196,35 @@ fn setup_ocr_offline_from_dir_and_mcp_validation() {
     })
     .unwrap_err();
     assert!(bad_url_err.to_string().contains("http:// or https://"));
+
+    let bad_ort_url_err = av_cli::ocr_setup::setup_ocr(&av_cli::ocr_setup::SetupOcrParams {
+        ocr_models_dir: Some(target_dir.clone()),
+        download: true,
+        force: false,
+        ort_url: Some("file:///C:/evil.zip".into()),
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(bad_ort_url_err.to_string().contains("http:// or https://"));
+
+    // inspect_ort_dll / validate_ort_dll reject non-PE files and older System32 v1.17 DLL
+    let dummy_dll = dir.path().join("dummy_ort.dll");
+    std::fs::write(&dummy_dll, b"not-a-valid-dll").unwrap();
+    assert!(!av_l10n::validate_ort_dll(&dummy_dll));
+    assert!(av_l10n::inspect_ort_dll(&dummy_dll).is_err());
+
+    #[cfg(windows)]
+    {
+        let sys_dll = Path::new(r"C:\Windows\System32\onnxruntime.dll");
+        if sys_dll.is_file() {
+            assert!(!av_l10n::validate_ort_dll(sys_dll));
+            let err = av_l10n::inspect_ort_dll(sys_dll).unwrap_err();
+            assert!(
+                err.contains("does not support required ORT C API"),
+                "expected C-ABI rejection for System32 onnxruntime.dll, got: {err}"
+            );
+        }
+    }
 
     // Explicit non-existent directory passed to probe_paddle_dynamic must NOT fall back silently
     let missing_explicit = dir.path().join("does_not_exist_ppocr");

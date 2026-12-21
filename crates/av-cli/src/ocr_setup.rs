@@ -1,6 +1,9 @@
 use crate::audit::{drain_pipe_bounded, format_output_snippet};
 use crate::{CliError, Result};
-use av_l10n::{PaddleDynamicStatus, default_ocr_models_dir, probe_paddle_dynamic, validate_ort_dll};
+use av_l10n::{
+    PaddleDynamicStatus, REQUIRED_ORT_API_VERSION, default_ocr_models_dir, inspect_ort_dll,
+    probe_paddle_dynamic,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Read;
@@ -19,6 +22,9 @@ const DEFAULT_PPOCR_REC_URL: &str =
     "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx";
 const DEFAULT_PPOCR_DICT_URL: &str =
     "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/ppocr_keys_v1.txt";
+#[cfg(all(windows, target_arch = "x86_64"))]
+const DEFAULT_ORT_WIN_X64_ZIP_URL: &str =
+    "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip";
 
 const HEADER_PEEK_BYTES: usize = 512;
 const MAX_DICT_READ_BYTES: usize = 16 * 1024 * 1024;
@@ -39,6 +45,8 @@ pub struct SetupOcrParams {
     pub rec_url: Option<String>,
     #[serde(default)]
     pub dict_url: Option<String>,
+    #[serde(default)]
+    pub ort_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +113,20 @@ fn resolve_download_url(override_url: Option<&str>, env_name: &str, default_url:
     non_empty_opt(override_url)
         .or_else(|| non_empty_env(env_name))
         .unwrap_or_else(|| default_url.to_string())
+}
+
+fn resolve_ort_download_url(override_url: Option<&str>) -> Option<String> {
+    if let Some(url) = non_empty_opt(override_url).or_else(|| non_empty_env("AGY_VISION_ORT_URL")) {
+        return Some(url);
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        Some(DEFAULT_ORT_WIN_X64_ZIP_URL.to_string())
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        None
+    }
 }
 
 fn looks_like_html(bytes: &[u8]) -> bool {
@@ -204,18 +226,17 @@ fn validate_dll_file(path: &Path) -> (bool, u64, String) {
         Ok(s) => s,
         Err(res) => return res,
     };
-    if validate_ort_dll(path) {
-        (
+    match inspect_ort_dll(path) {
+        Ok(ver) => (
             true,
             size,
-            format!("valid onnxruntime.dll exporting OrtGetApiBase ({size} bytes)"),
-        )
-    } else {
-        (
+            format!("valid onnxruntime.dll v{ver} ({size} bytes)"),
+        ),
+        Err(reason) => (
             false,
             size,
-            format!("invalid onnxruntime.dll ({size} bytes; OrtGetApiBase not found)"),
-        )
+            format!("invalid onnxruntime.dll ({size} bytes; {reason})"),
+        ),
     }
 }
 
@@ -336,7 +357,7 @@ fn stage_from_dir(from_dir: &Path, target_dir: &Path, force: bool) -> Result<Vec
     Ok(staged)
 }
 
-fn download_with_curl(url: &str, target_dir: &Path, canonical_name: &str) -> Result<()> {
+fn validate_http_url(url: &str, canonical_name: &str) -> Result<String> {
     let trimmed_url = url.trim();
     let lower_url = trimmed_url.to_ascii_lowercase();
     if !lower_url.starts_with("https://") && !lower_url.starts_with("http://") {
@@ -344,39 +365,20 @@ fn download_with_curl(url: &str, target_dir: &Path, canonical_name: &str) -> Res
             "download URL for '{canonical_name}' must use http:// or https:// scheme, got '{trimmed_url}'"
         )));
     }
+    Ok(trimmed_url.to_string())
+}
 
-    let tmp_name = format!(".tmp_{canonical_name}_{}", std::process::id());
-    let tmp_path = target_dir.join(tmp_name);
-    let _guard = TempDownloadGuard(tmp_path.clone());
-
-    #[cfg(windows)]
-    let curl_bin = "curl.exe";
-    #[cfg(not(windows))]
-    let curl_bin = "curl";
-
-    let mut cmd = Command::new(curl_bin);
-    cmd.args([
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--max-time",
-        "120",
-        "-o",
-    ])
-    .arg(&tmp_path)
-    .arg("--")
-    .arg(trimmed_url)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+fn run_command_capture(mut cmd: Command, context: &str) -> Result<()> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = cmd.spawn().map_err(|e| {
-        CliError::CommandFailed(format!("failed to invoke '{curl_bin}' for '{url}': {e}"))
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CliError::CommandFailed(format!("failed to invoke {context}: {e}")))?;
     let out_h = child
         .stdout
         .take()
@@ -392,9 +394,50 @@ fn download_with_curl(url: &str, target_dir: &Path, canonical_name: &str) -> Res
     if !status.success() {
         let detail = format_output_snippet(&stderr, &stdout);
         return Err(CliError::CommandFailed(format!(
-            "'{curl_bin}' failed for '{url}' with status {status}{detail}"
+            "{context} failed with status {status}{detail}"
         )));
     }
+    Ok(())
+}
+
+fn run_curl_download(
+    trimmed_url: &str,
+    dst_path: &Path,
+    target_name: &str,
+    max_time_secs: &str,
+) -> Result<()> {
+    #[cfg(windows)]
+    let curl_bin = "curl.exe";
+    #[cfg(not(windows))]
+    let curl_bin = "curl";
+
+    let mut cmd = Command::new(curl_bin);
+    cmd.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--max-time",
+        max_time_secs,
+        "-o",
+    ])
+    .arg(dst_path)
+    .arg("--")
+    .arg(trimmed_url);
+
+    run_command_capture(
+        cmd,
+        &format!("'{curl_bin}' for '{target_name}' ({trimmed_url})"),
+    )
+}
+
+fn download_with_curl(url: &str, target_dir: &Path, canonical_name: &str) -> Result<()> {
+    let trimmed_url = validate_http_url(url, canonical_name)?;
+    let tmp_name = format!(".tmp_{canonical_name}_{}", std::process::id());
+    let tmp_path = target_dir.join(tmp_name);
+    let _guard = TempDownloadGuard(tmp_path.clone());
+
+    run_curl_download(&trimmed_url, &tmp_path, canonical_name, "120")?;
 
     let (valid, _, reason) = match canonical_name {
         "det.onnx" | "rec.onnx" => validate_onnx_file(&tmp_path),
@@ -412,6 +455,107 @@ fn download_with_curl(url: &str, target_dir: &Path, canonical_name: &str) -> Res
         let _ = std::fs::remove_file(&dst);
     }
     std::fs::rename(&tmp_path, &dst)?;
+    Ok(())
+}
+
+fn find_file_named_ci(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+            {
+                return Some(path);
+            }
+        } else if path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    for sub in subdirs {
+        if let Some(found) = find_file_named_ci(&sub, target_name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn extract_ort_dll_from_download(
+    download_path: &Path,
+    work_dir: &Path,
+    source_label: &str,
+) -> Result<PathBuf> {
+    let head = read_head(download_path, 2).unwrap_or_default();
+    let extracted_dll = if head.starts_with(b"MZ") {
+        download_path.to_path_buf()
+    } else {
+        let extract_dir = work_dir.join("extract");
+        std::fs::create_dir_all(&extract_dir)?;
+
+        #[cfg(windows)]
+        let tar_bin = "tar.exe";
+        #[cfg(not(windows))]
+        let tar_bin = "tar";
+
+        let mut fast_cmd = Command::new(tar_bin);
+        fast_cmd
+            .arg("-xf")
+            .arg(download_path)
+            .arg("--strip-components=2")
+            .arg("-C")
+            .arg(&extract_dir)
+            .arg("*/lib/onnxruntime.dll");
+        let _ = run_command_capture(fast_cmd, &format!("'{tar_bin}' targeted ORT extract"));
+
+        let direct = extract_dir.join("onnxruntime.dll");
+        if direct.is_file() {
+            direct
+        } else {
+            let mut full_cmd = Command::new(tar_bin);
+            full_cmd
+                .arg("-xf")
+                .arg(download_path)
+                .arg("-C")
+                .arg(&extract_dir);
+            run_command_capture(
+                full_cmd,
+                &format!("'{tar_bin}' extract for '{source_label}'"),
+            )?;
+            find_file_named_ci(&extract_dir, "onnxruntime.dll").ok_or_else(|| {
+                CliError::CommandFailed(format!(
+                    "downloaded ORT archive from '{source_label}' does not contain onnxruntime.dll"
+                ))
+            })?
+        }
+    };
+
+    if let Err(reason) = inspect_ort_dll(&extracted_dll) {
+        return Err(CliError::CommandFailed(format!(
+            "downloaded 'onnxruntime.dll' from '{source_label}' failed validation: {reason}"
+        )));
+    }
+    Ok(extracted_dll)
+}
+
+fn download_and_extract_ort_dll(url: &str, target_dir: &Path) -> Result<()> {
+    let trimmed_url = validate_http_url(url, "onnxruntime.dll")?;
+    let tmp_dir = tempfile::Builder::new()
+        .prefix(".tmp_ort_")
+        .tempdir_in(target_dir)?;
+
+    let download_path = tmp_dir.path().join("onnxruntime_download.bin");
+    run_curl_download(&trimmed_url, &download_path, "onnxruntime.dll", "180")?;
+
+    let extracted_dll = extract_ort_dll_from_download(&download_path, tmp_dir.path(), url)?;
+
+    let dst = target_dir.join("onnxruntime.dll");
+    if dst.exists() {
+        let _ = std::fs::remove_file(&dst);
+    }
+    std::fs::rename(&extracted_dll, &dst)?;
     Ok(())
 }
 
@@ -451,7 +595,8 @@ fn build_instructions(
     }
     if !status.ort_dll_valid {
         parts.push(format!(
-            "Place a valid `onnxruntime.dll` (Microsoft ONNX Runtime C API) inside '{}' or set ORT_DYLIB_PATH.",
+            "Place a valid `onnxruntime.dll` (Microsoft ONNX Runtime C API v1.{}+) inside '{}' (or run `setup-ocr --download`) or set ORT_DYLIB_PATH.",
+            REQUIRED_ORT_API_VERSION,
             target_dir.display()
         ));
     }
@@ -492,15 +637,38 @@ pub fn setup_ocr(params: &SetupOcrParams) -> Result<SetupOcrReport> {
             DEFAULT_PPOCR_DICT_URL,
         );
 
-        for (name, url) in [
+        let ort_url = resolve_ort_download_url(params.ort_url.as_deref());
+
+        let targets = [
             ("det.onnx", det_url.as_str()),
             ("rec.onnx", rec_url.as_str()),
             ("ppocr_keys_v1.txt", dict_url.as_str()),
-        ] {
+        ];
+        for (name, url) in &targets {
+            let current = validate_canonical_file(&target_dir, name);
+            if params.force || !current.valid {
+                validate_http_url(url, name)?;
+            }
+        }
+        if let Some(ref url) = ort_url {
+            let current = validate_canonical_file(&target_dir, "onnxruntime.dll");
+            if params.force || !current.valid {
+                validate_http_url(url, "onnxruntime.dll")?;
+            }
+        }
+
+        for (name, url) in targets {
             let current = validate_canonical_file(&target_dir, name);
             if params.force || !current.valid {
                 download_with_curl(url, &target_dir, name)?;
                 downloaded_files.push(name.to_string());
+            }
+        }
+        if let Some(ref url) = ort_url {
+            let current = validate_canonical_file(&target_dir, "onnxruntime.dll");
+            if params.force || !current.valid {
+                download_and_extract_ort_dll(url, &target_dir)?;
+                downloaded_files.push("onnxruntime.dll".to_string());
             }
         }
     }
@@ -539,4 +707,112 @@ pub fn setup_ocr(params: &SetupOcrParams) -> Result<SetupOcrReport> {
         ready,
         instructions,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_ort_dll_covers_mz_bypass_archive_layouts_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Direct PE ('MZ') download bypasses archive extraction and hits inspect_ort_dll
+        let mz_path = dir.path().join("direct.bin");
+        std::fs::write(&mz_path, b"MZ-invalid-pe").unwrap();
+        let mz_work = dir.path().join("work_mz");
+        std::fs::create_dir_all(&mz_work).unwrap();
+        let err = extract_ort_dll_from_download(&mz_path, &mz_work, "https://example.com/ort.dll")
+            .unwrap_err();
+        assert!(err.to_string().contains("failed validation"), "got: {err}");
+
+        #[cfg(windows)]
+        let tar_bin = "tar.exe";
+        #[cfg(not(windows))]
+        let tar_bin = "tar";
+
+        // 2. Standard Microsoft layout: pkg/lib/onnxruntime.dll -> fast targeted extract
+        let fast_src = dir.path().join("fast_src");
+        let fast_lib = fast_src.join("ort-pkg").join("lib");
+        std::fs::create_dir_all(&fast_lib).unwrap();
+        std::fs::write(fast_lib.join("onnxruntime.dll"), b"invalid-dll-payload").unwrap();
+        let fast_archive = dir.path().join("fast.zip");
+        let mut mk_fast = Command::new(tar_bin);
+        mk_fast
+            .args(["-a", "-c", "-f"])
+            .arg(&fast_archive)
+            .arg("-C")
+            .arg(&fast_src)
+            .arg("ort-pkg");
+        if run_command_capture(mk_fast, "create fast test archive").is_ok() {
+            let fast_work = dir.path().join("work_fast");
+            std::fs::create_dir_all(&fast_work).unwrap();
+            let err = extract_ort_dll_from_download(
+                &fast_archive,
+                &fast_work,
+                "https://example.com/fast.zip",
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("failed validation"),
+                "expected inspect_ort_dll rejection after fast extract, got: {err}"
+            );
+            assert!(fast_work.join("extract").join("onnxruntime.dll").is_file());
+        }
+
+        // 3. Fallback nested layout: custom/sub/onnxruntime.dll -> full extract + find_file_named_ci
+        let fallback_src = dir.path().join("fallback_src");
+        let fallback_nested = fallback_src.join("custom").join("nested");
+        std::fs::create_dir_all(&fallback_nested).unwrap();
+        std::fs::write(fallback_nested.join("onnxruntime.dll"), b"invalid-nested-dll").unwrap();
+        let fallback_archive = dir.path().join("fallback.zip");
+        let mut mk_fb = Command::new(tar_bin);
+        mk_fb
+            .args(["-a", "-c", "-f"])
+            .arg(&fallback_archive)
+            .arg("-C")
+            .arg(&fallback_src)
+            .arg("custom");
+        if run_command_capture(mk_fb, "create fallback test archive").is_ok() {
+            let fb_work = dir.path().join("work_fb");
+            std::fs::create_dir_all(&fb_work).unwrap();
+            let err = extract_ort_dll_from_download(
+                &fallback_archive,
+                &fb_work,
+                "https://example.com/fallback.zip",
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("failed validation"),
+                "expected inspect_ort_dll rejection after fallback extract, got: {err}"
+            );
+        }
+
+        // 4. Archive without onnxruntime.dll fails cleanly
+        let empty_src = dir.path().join("empty_src");
+        std::fs::create_dir_all(&empty_src).unwrap();
+        std::fs::write(empty_src.join("README.txt"), b"no dll here").unwrap();
+        let empty_archive = dir.path().join("empty.zip");
+        let mut mk_empty = Command::new(tar_bin);
+        mk_empty
+            .args(["-a", "-c", "-f"])
+            .arg(&empty_archive)
+            .arg("-C")
+            .arg(&empty_src)
+            .arg("README.txt");
+        if run_command_capture(mk_empty, "create empty test archive").is_ok() {
+            let empty_work = dir.path().join("work_empty");
+            std::fs::create_dir_all(&empty_work).unwrap();
+            let err = extract_ort_dll_from_download(
+                &empty_archive,
+                &empty_work,
+                "https://example.com/empty.zip",
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("does not contain onnxruntime.dll"),
+                "got: {err}"
+            );
+        }
+    }
 }

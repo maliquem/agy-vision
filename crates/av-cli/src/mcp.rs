@@ -299,6 +299,7 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                     "det_url": { "type": "string" },
                     "rec_url": { "type": "string" },
                     "dict_url": { "type": "string" },
+                    "ort_url": { "type": "string" },
                     "verbose": { "type": "boolean" }
                 }
             }
@@ -719,6 +720,7 @@ fn dispatch_tool(
                 det_url: opt_str(args, "det_url").map(ToString::to_string),
                 rec_url: opt_str(args, "rec_url").map(ToString::to_string),
                 dict_url: opt_str(args, "dict_url").map(ToString::to_string),
+                ort_url: opt_str(args, "ort_url").map(ToString::to_string),
             };
             let report = setup_ocr(&params)?;
             Ok(serde_json::to_value(report)?)

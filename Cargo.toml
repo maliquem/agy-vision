@@ -25,7 +25,7 @@ hound = "3.5"
 image = { version = "0.25", default-features = false, features = ["png"] }
 libloading = "0.8"
 memmap2 = "0.9"
-ort = { version = "2.0.0-rc.10", default-features = false, features = ["load-dynamic"] }
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["load-dynamic", "api-22"] }
 postcard = { version = "1.1", features = ["use-std"] }
 rayon = "1.10"
 realfft = "3.4"

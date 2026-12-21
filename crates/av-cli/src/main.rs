@@ -154,6 +154,8 @@ enum Commands {
         rec_url: Option<String>,
         #[arg(long)]
         dict_url: Option<String>,
+        #[arg(long)]
+        ort_url: Option<String>,
     },
     /// Headlessly render a local .html file without stealing desktop focus and audit PNG(s)
     CaptureHtml(Box<CaptureHtmlArgs>),
@@ -449,6 +451,7 @@ fn run() -> Result<bool> {
             det_url,
             rec_url,
             dict_url,
+            ort_url,
         } => {
             let report = setup_ocr(&SetupOcrParams {
                 ocr_models_dir,
@@ -458,6 +461,7 @@ fn run() -> Result<bool> {
                 det_url,
                 rec_url,
                 dict_url,
+                ort_url,
             })?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(true)
