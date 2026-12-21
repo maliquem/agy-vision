@@ -1,6 +1,8 @@
 pub mod audit;
+pub mod html_capture;
 pub mod ledger;
 pub mod mcp;
+pub mod ocr_setup;
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};

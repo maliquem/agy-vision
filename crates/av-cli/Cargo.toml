@@ -14,12 +14,10 @@ av-format.workspace = true
 av-l10n.workspace = true
 av-video.workspace = true
 clap.workspace = true
+image.workspace = true
 postcard.workspace = true
 redb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
-image.workspace = true
 tempfile.workspace = true
+thiserror.workspace = true

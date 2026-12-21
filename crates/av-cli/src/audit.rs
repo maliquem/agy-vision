@@ -1,5 +1,11 @@
 use crate::ledger::{GoldenRecord, QaLedger, SceneStatus, SuiteStatus};
 use crate::{AuditProfile, CliError, Result};
+
+pub use crate::html_capture::{
+    BlankFrameMetrics, CaptureHtmlParams, HtmlCaptureReport, HtmlVariantResult,
+    HtmlViewportVariant, capture_html, resolve_headless_browser,
+};
+pub use crate::ocr_setup::{OcrFileStatus, SetupOcrParams, SetupOcrReport, setup_ocr};
 use av_audio::{AudioAuditReport, audit_manifest_audio};
 use av_format::{
     DumpManifest, MmapRqaBuffer, RqaSemantic, hash_file_blake3, resolve_binary_blake3,
@@ -13,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(120);
@@ -482,7 +490,7 @@ pub fn ocr_status_json(ocr_models_dir: Option<&Path>) -> Result<serde_json::Valu
     Ok(val)
 }
 
-fn drain_pipe_bounded<R: Read>(mut reader: R) -> String {
+pub(crate) fn drain_pipe_bounded<R: Read>(mut reader: R) -> String {
     let mut kept = Vec::new();
     let mut buf = [0u8; 4096];
     while let Ok(n) = reader.read(&mut buf) {
@@ -497,22 +505,24 @@ fn drain_pipe_bounded<R: Read>(mut reader: R) -> String {
     String::from_utf8_lossy(&kept).into_owned()
 }
 
-fn kill_process_tree(child: &mut Child) {
+pub(crate) fn kill_process_tree(child: &mut Child) {
     #[cfg(windows)]
     {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let pid = child.id().to_string();
         let _ = Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
     let _ = child.kill();
     let _ = child.wait();
 }
 
-fn format_output_snippet(stderr: &str, stdout: &str) -> String {
+pub(crate) fn format_output_snippet(stderr: &str, stdout: &str) -> String {
     let raw = if !stderr.trim().is_empty() {
         stderr.trim()
     } else {

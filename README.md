@@ -14,7 +14,7 @@ O workspace é compilado para o toolchain `x86_64-pc-windows-gnullvm` (configura
 | `av-video` | Auditoria paralela por tiles `64x64`, 7 regras determinísticas de renderização, diff golden e pranchas PNG 2×2 | `rayon`, `image` (PNG only), `av-format` |
 | `av-audio` | Leitura/escrita IEEE Float32 pré-clamp (com fallback PCM) e 4 regras DSP determinísticas | `hound`, `realfft`, `av-format` |
 | `av-l10n` | QA determinístico de localização/tradução de jogos: 7 regras `L10N_*`, PaddleOCR v4 ONNX dinâmico (`load-dynamic`, zero `cc`) + Stage 0 pure-Rust + ponte `gametrans` | `ort` (`load-dynamic`), `libloading`, `rayon`, `image`, `av-format`, `av-video`, `av-audio` |
-| `av-cli` | Binário `agy-vision`, subcomandos CLI, FSM anti-atalho em `qa_ledger.redb`, gerador HTML e servidor MCP `stdio` (10 tools) | `clap`, `redb`, `postcard`, `av-format`, `av-video`, `av-audio`, `av-l10n` |
+| `av-cli` | Binário `agy-vision`, subcomandos CLI, captura HTML headless, setup OCR, FSM anti-atalho em `qa_ledger.redb`, gerador HTML e servidor MCP `stdio` (12 tools) | `clap`, `redb`, `postcard`, `av-format`, `av-video`, `av-audio`, `av-l10n` |
 
 ---
 
@@ -324,6 +324,12 @@ agy-vision plan-l10n --ledger qa_ledger.redb --project bof4_ptbr --gametrans-dir
 
 # Verifica disponibilidade dinâmica de onnxruntime.dll + modelos PaddleOCR v4 ONNX
 agy-vision ocr-status
+
+# Prepara/valida modelos PaddleOCR v4 ONNX no diretório canônico (offline ou --download)
+agy-vision setup-ocr --from-dir C:\models\ppocr_v4
+
+# Captura HTML local sem roubar foco (dark/light/both) e roda VIS_SOLID_OR_BLANK_FRAME + av-l10n opcional
+agy-vision capture-html --html-path .\out\gallery.html --color-scheme both --out-dir out\captures
 ```
 
 ### Servidor MCP `stdio` (`agy-vision mcp`)
@@ -331,10 +337,10 @@ agy-vision ocr-status
 O servidor implementa JSON-RPC 2.0 sobre `stdin`/`stdout` (protocolo `2024-11-05`) detectando automaticamente framing **NDJSON** (uma linha JSON por mensagem) ou **`Content-Length`** (cabeçalho HTTP-style, limite de `16 MiB` por mensagem).
 
 Perfis suportados via `--profile`:
-- `full` (padrão): expõe todas as **10 tools** e executa vídeo + áudio (+ `av-l10n` quando `l10n` estiver presente no manifesto).
-- `visual`: expõe as 7 tools originais de vídeo/suíte e executa apenas regras de vídeo.
-- `audio`: executa apenas regras de áudio e oculta/desabilita golden diff e tools `l10n`.
-- `l10n`: expõe 8 tools (`av_suite_status`, `av_run_scene`, `av_run_batch`, `av_check_dump`, `av_check_l10n`, `av_plan_l10n`, `av_ocr_status`, `av_build_gallery`) e executa apenas regras de localização.
+- `full` (padrão): expõe todas as **12 tools** e executa vídeo + áudio (+ `av-l10n` quando `l10n` estiver presente no manifesto).
+- `visual`: expõe **8 tools** (7 tools de vídeo/suíte + `av_capture_html`) e executa apenas regras de vídeo.
+- `audio`: executa apenas regras de áudio e oculta/desabilita golden diff, `capture-html` e tools `l10n`.
+- `l10n`: expõe **10 tools** (`av_suite_status`, `av_run_scene`, `av_run_batch`, `av_check_dump`, `av_check_l10n`, `av_plan_l10n`, `av_ocr_status`, `av_setup_ocr`, `av_capture_html`, `av_build_gallery`) e executa apenas regras de localização.
 
 #### Snippet para Antigravity / Claude Code
 
@@ -369,6 +375,8 @@ Perfis suportados via `--profile`:
 | `av_check_l10n` | — (`manifest_path`, `image_path` ou `image_paths`) | `image_paths`, `expected_text`, `source_text`, `roi`, `prepared_json_path`, `font_widths_path`, `reference_untranslated_path`, `source_glyph_sheets`, `fmv_manifest_path`, `audio_time_ms`, `allow_eastern_chars`, `enable_paddle_ocr`, `diag_out_dir`, `verbose`, etc. | Executa as 7 regras `L10N_*` + PaddleOCR dinâmico opcional sobre manifesto, `.png`/`.rqabuf` direto ou lote `image_paths`, gera pranchas 2×2 `diag_L10N_*.png` e emite `recommended_model` (`gemini-helium-medium` quando limpo, `gemini-helium-high` / `gemini-4-hydrogen-high` em falhas `L10N_*`). |
 | `av_plan_l10n` | `project_id` | `prepared_json_path`, `gametrans_dir`, `target_lang`, `binary_path`, `binary_blake3`, `ledger_path`, `out_dir`, `max_samples`, `register_in_ledger` | Seleciona checkpoints críticos anti-atalho (100% diacríticos PT-BR, expansões, UI fixa, gráficos e FMV), grava scaffolds `manifest.json` e registra `Pending` em `qa_ledger.redb`. |
 | `av_ocr_status` | — | `ocr_models_dir` | Verifica disponibilidade dinâmica de `onnxruntime.dll`, modelos PaddleOCR v4 ONNX, fallback CLI e `recommended_qa_model` (`gemini-helium-medium` / `flash`). |
+| `av_setup_ocr` | — | `ocr_models_dir`, `from_dir`, `download`, `force`, `det_url`, `rec_url`, `dict_url`, `verbose` | Prepara e valida o diretório canônico PaddleOCR v4 ONNX (`det.onnx`, `rec.onnx`, `ppocr_keys_v1.txt`, `onnxruntime.dll`) via cópia local `--from-dir` ou download com `curl`. |
+| `av_capture_html` | `html_path` | `out_dir`, `width`, `height`, `color_scheme`, `query`, `variants`, `virtual_time_ms`, `timeout_ms`, `browser_bin`, `check_l10n`, `target_lang`, `source_lang`, `expected_text`, `roi`, `verbose` | Renderiza `.html` local em modo headless isolado (sem roubo de foco) em variantes `dark`/`light`/customizadas e audita cada PNG (`VIS_SOLID_OR_BLANK_FRAME` + `av-l10n` opcional). |
 
 ### Integração com `agy-toolkit/model-router`
 

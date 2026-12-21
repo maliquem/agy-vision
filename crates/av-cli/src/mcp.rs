@@ -1,6 +1,7 @@
 use crate::audit::{
-    CheckL10nParams, PlanL10nParams, build_gallery, check_dump, check_l10n_json, diff_golden,
-    ocr_status_json, plan_l10n, promote_golden, run_batch, run_scene,
+    CaptureHtmlParams, CheckL10nParams, HtmlViewportVariant, PlanL10nParams, SetupOcrParams,
+    build_gallery, capture_html, check_dump, check_l10n_json, diff_golden, ocr_status_json,
+    plan_l10n, promote_golden, run_batch, run_scene, setup_ocr,
 };
 use crate::ledger::QaLedger;
 use crate::{AuditProfile, CliError, Result};
@@ -285,6 +286,62 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "av_setup_ocr",
+            "description": "Prepares and validates the PaddleOCR v4 ONNX directory (stages local files via from_dir or downloads via curl when download=true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ocr_models_dir": { "type": "string" },
+                    "from_dir": { "type": "string" },
+                    "download": { "type": "boolean" },
+                    "force": { "type": "boolean" },
+                    "det_url": { "type": "string" },
+                    "rec_url": { "type": "string" },
+                    "dict_url": { "type": "string" },
+                    "verbose": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "av_capture_html",
+            "description": "Headlessly renders a local .html file via isolated Edge/Chrome (zero focus theft) across dark/light/custom viewports and runs VIS_SOLID_OR_BLANK_FRAME + optional av-l10n checks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "html_path": { "type": "string" },
+                    "out_dir": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "color_scheme": { "type": "string", "enum": ["dark", "light", "both"] },
+                    "query": { "type": "string" },
+                    "variants": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "width": { "type": "integer" },
+                                "height": { "type": "integer" },
+                                "color_scheme": { "type": "string", "enum": ["dark", "light"] },
+                                "query": { "type": "string" }
+                            },
+                            "required": ["name"]
+                        }
+                    },
+                    "virtual_time_ms": { "type": "integer" },
+                    "timeout_ms": { "type": "integer" },
+                    "browser_bin": { "type": "string" },
+                    "check_l10n": { "type": "boolean" },
+                    "target_lang": { "type": "string" },
+                    "source_lang": { "type": "string" },
+                    "expected_text": { "type": "string" },
+                    "roi": { "type": "array", "items": { "type": "integer" } },
+                    "verbose": { "type": "boolean" }
+                },
+                "required": ["html_path"]
+            }
+        }),
     ];
 
     all.into_iter()
@@ -460,7 +517,10 @@ fn parse_allow_eastern_chars(args: &Value) -> Result<Vec<char>> {
 fn is_tool_enabled_for_profile(name: &str, profile: AuditProfile) -> bool {
     match profile {
         AuditProfile::Full => true,
-        AuditProfile::Visual => !matches!(name, "av_check_l10n" | "av_plan_l10n" | "av_ocr_status"),
+        AuditProfile::Visual => !matches!(
+            name,
+            "av_check_l10n" | "av_plan_l10n" | "av_ocr_status" | "av_setup_ocr"
+        ),
         AuditProfile::Audio => !matches!(
             name,
             "av_diff_golden"
@@ -468,6 +528,8 @@ fn is_tool_enabled_for_profile(name: &str, profile: AuditProfile) -> bool {
                 | "av_check_l10n"
                 | "av_plan_l10n"
                 | "av_ocr_status"
+                | "av_setup_ocr"
+                | "av_capture_html"
         ),
         AuditProfile::L10n => !matches!(name, "av_diff_golden" | "av_promote_golden"),
     }
@@ -644,6 +706,71 @@ fn dispatch_tool(
         "av_ocr_status" => {
             let models_dir = opt_str(args, "ocr_models_dir").map(Path::new);
             ocr_status_json(models_dir)
+        }
+        "av_setup_ocr" => {
+            let params = SetupOcrParams {
+                ocr_models_dir: opt_str(args, "ocr_models_dir").map(PathBuf::from),
+                from_dir: opt_str(args, "from_dir").map(PathBuf::from),
+                download: args
+                    .get("download")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                force: args.get("force").and_then(Value::as_bool).unwrap_or(false),
+                det_url: opt_str(args, "det_url").map(ToString::to_string),
+                rec_url: opt_str(args, "rec_url").map(ToString::to_string),
+                dict_url: opt_str(args, "dict_url").map(ToString::to_string),
+            };
+            let report = setup_ocr(&params)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "av_capture_html" => {
+            let html_path = PathBuf::from(req_str(args, "html_path")?);
+            let variants: Vec<HtmlViewportVariant> = match args.get("variants") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                    CliError::InvalidArgument(format!("invalid 'variants' argument: {e}"))
+                })?,
+            };
+            let defaults = CaptureHtmlParams::default();
+            let params = CaptureHtmlParams {
+                html_path,
+                out_dir: opt_str(args, "out_dir").map(PathBuf::from),
+                width: args
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(defaults.width),
+                height: args
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(defaults.height),
+                color_scheme: opt_str(args, "color_scheme")
+                    .map(ToString::to_string)
+                    .unwrap_or(defaults.color_scheme),
+                query: opt_str(args, "query").map(ToString::to_string),
+                variants,
+                virtual_time_ms: args
+                    .get("virtual_time_ms")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(defaults.virtual_time_ms),
+                timeout_ms: args
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(defaults.timeout_ms),
+                browser_bin: opt_str(args, "browser_bin").map(PathBuf::from),
+                check_l10n: args
+                    .get("check_l10n")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                target_lang: opt_str(args, "target_lang").map(ToString::to_string),
+                source_lang: opt_str(args, "source_lang").map(ToString::to_string),
+                expected_text: opt_str(args, "expected_text").map(ToString::to_string),
+                roi: parse_opt_roi(args)?,
+            };
+            let report = capture_html(&params)?;
+            Ok(serde_json::to_value(report)?)
         }
         other => Err(CliError::NotFound(format!("unknown MCP tool '{other}'"))),
     }

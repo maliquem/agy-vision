@@ -286,7 +286,7 @@ fn measure_box_stats(img: &RgbaImage, bx: u32, by: u32, bw: u32, bh: u32) -> (f3
     (edges as f32 / total as f32, fg as f32 / total as f32)
 }
 
-fn validate_ort_dll(path: &Path) -> bool {
+pub fn validate_ort_dll(path: &Path) -> bool {
     let Ok(lib) = (unsafe { libloading::Library::new(path) }) else {
         return false;
     };
@@ -300,6 +300,62 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Returns the canonical per-user directory for PaddleOCR v4 ONNX models.
+pub fn default_ocr_models_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(local) = non_empty_env("LOCALAPPDATA") {
+            return Some(
+                PathBuf::from(local)
+                    .join("agy-vision")
+                    .join("models")
+                    .join("ppocr_v4"),
+            );
+        }
+        non_empty_env("USERPROFILE").map(|home| {
+            PathBuf::from(home)
+                .join("AppData")
+                .join("Local")
+                .join("agy-vision")
+                .join("models")
+                .join("ppocr_v4")
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = non_empty_env("XDG_DATA_HOME") {
+            return Some(
+                PathBuf::from(xdg)
+                    .join("agy-vision")
+                    .join("models")
+                    .join("ppocr_v4"),
+            );
+        }
+        non_empty_env("HOME").map(|home| {
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("agy-vision")
+                .join("models")
+                .join("ppocr_v4")
+        })
+    }
+}
+
+fn dir_has_any_ocr_asset(dir: &Path) -> bool {
+    [
+        "ch_PP-OCRv4_det_infer.onnx",
+        "det.onnx",
+        "japan_PP-OCRv4_rec_infer.onnx",
+        "ch_PP-OCRv4_rec_infer.onnx",
+        "rec.onnx",
+        "japan_dict.txt",
+        "ppocr_keys_v1.txt",
+    ]
+    .iter()
+    .any(|name| dir.join(name).is_file())
+}
+
 fn candidate_models_dirs(models_dir_override: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(d) = models_dir_override {
@@ -307,6 +363,9 @@ fn candidate_models_dirs(models_dir_override: Option<&Path>) -> Vec<PathBuf> {
     }
     if let Some(d) = non_empty_env("AGY_VISION_OCR_MODELS_DIR") {
         dirs.push(PathBuf::from(d));
+    }
+    if let Some(default_dir) = default_ocr_models_dir() {
+        dirs.push(default_dir);
     }
     if let Some(local) = non_empty_env("LOCALAPPDATA") {
         dirs.push(PathBuf::from(local).join("gametrans").join("ocr_models"));
@@ -318,8 +377,16 @@ fn candidate_models_dirs(models_dir_override: Option<&Path>) -> Vec<PathBuf> {
 /// Probes `onnxruntime.dll` (via `libloading` checking `OrtGetApiBase\0`), PaddleOCR v4 ONNX
 /// models, and CLI fallback (`AGY_VISION_OCR_CMD` / `GAMETRANS_STAGE1_OCR_CMD`).
 pub fn probe_paddle_dynamic(models_dir_override: Option<&Path>) -> PaddleDynamicStatus {
-    let model_dirs = candidate_models_dirs(models_dir_override);
-    let models_dir = model_dirs.iter().find(|d| d.is_dir()).cloned();
+    let models_dir = if let Some(explicit) = models_dir_override {
+        explicit.is_dir().then(|| explicit.to_path_buf())
+    } else {
+        let model_dirs = candidate_models_dirs(None);
+        model_dirs
+            .iter()
+            .find(|d| d.is_dir() && dir_has_any_ocr_asset(d))
+            .cloned()
+            .or_else(|| model_dirs.iter().find(|d| d.is_dir()).cloned())
+    };
 
     let mut dll_candidates: Vec<PathBuf> = Vec::new();
     if let Some(env_dll) = non_empty_env("ORT_DYLIB_PATH") {
@@ -330,6 +397,9 @@ pub fn probe_paddle_dynamic(models_dir_override: Option<&Path>) -> PaddleDynamic
         if let Some(parent) = md.parent() {
             dll_candidates.push(parent.join("ort").join("onnxruntime.dll"));
         }
+    }
+    if let Some(default_dir) = default_ocr_models_dir() {
+        dll_candidates.push(default_dir.join("onnxruntime.dll"));
     }
     if let Some(local) = non_empty_env("LOCALAPPDATA") {
         let base = PathBuf::from(local).join("gametrans");
@@ -359,17 +429,23 @@ pub fn probe_paddle_dynamic(models_dir_override: Option<&Path>) -> PaddleDynamic
     let mut dict_path = None;
 
     if let Some(ref md) = models_dir {
-        let det = md.join("ch_PP-OCRv4_det_infer.onnx");
-        if det.is_file() {
-            det_model_path = Some(det);
+        let ch_det = md.join("ch_PP-OCRv4_det_infer.onnx");
+        let std_det = md.join("det.onnx");
+        if ch_det.is_file() {
+            det_model_path = Some(ch_det);
+        } else if std_det.is_file() {
+            det_model_path = Some(std_det);
         }
 
         let jp_rec = md.join("japan_PP-OCRv4_rec_infer.onnx");
         let ch_rec = md.join("ch_PP-OCRv4_rec_infer.onnx");
+        let std_rec = md.join("rec.onnx");
         if jp_rec.is_file() {
             rec_model_path = Some(jp_rec);
         } else if ch_rec.is_file() {
             rec_model_path = Some(ch_rec);
+        } else if std_rec.is_file() {
+            rec_model_path = Some(std_rec);
         }
 
         let jp_dict = md.join("japan_dict.txt");

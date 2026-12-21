@@ -1,6 +1,7 @@
 use av_cli::audit::{
-    CheckL10nParams, PlanL10nParams, build_gallery, check_dump, diff_golden, plan_l10n,
-    promote_golden, run_batch, run_scene,
+    CaptureHtmlParams, CheckL10nParams, HtmlViewportVariant, PlanL10nParams, SetupOcrParams,
+    build_gallery, capture_html, check_dump, diff_golden, plan_l10n, promote_golden, run_batch,
+    run_scene, setup_ocr,
 };
 use av_cli::ledger::QaLedger;
 use av_cli::{AuditProfile, CliError, Result, mcp};
@@ -137,6 +138,25 @@ enum Commands {
         #[arg(long)]
         ocr_models_dir: Option<PathBuf>,
     },
+    /// Prepare, stage, or download PaddleOCR v4 ONNX models into the canonical directory
+    SetupOcr {
+        #[arg(long)]
+        ocr_models_dir: Option<PathBuf>,
+        #[arg(long)]
+        from_dir: Option<PathBuf>,
+        #[arg(long)]
+        download: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        det_url: Option<String>,
+        #[arg(long)]
+        rec_url: Option<String>,
+        #[arg(long)]
+        dict_url: Option<String>,
+    },
+    /// Headlessly render a local .html file without stealing desktop focus and audit PNG(s)
+    CaptureHtml(Box<CaptureHtmlArgs>),
     /// Run MCP stdio JSON-RPC 2.0 server
     Mcp {
         #[arg(long, value_enum, default_value_t = AuditProfile::Full)]
@@ -198,6 +218,40 @@ struct CheckL10nArgs {
     ocr_models_dir: Option<PathBuf>,
     #[arg(long)]
     out_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct CaptureHtmlArgs {
+    #[arg(long)]
+    html_path: PathBuf,
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 1440)]
+    width: u32,
+    #[arg(long, default_value_t = 900)]
+    height: u32,
+    #[arg(long, default_value = "dark")]
+    color_scheme: String,
+    #[arg(long)]
+    query: Option<String>,
+    #[arg(long)]
+    variants_json: Option<String>,
+    #[arg(long, default_value_t = 1500)]
+    virtual_time_ms: u32,
+    #[arg(long, default_value_t = 25_000)]
+    timeout_ms: u64,
+    #[arg(long)]
+    browser_bin: Option<PathBuf>,
+    #[arg(long)]
+    check_l10n: bool,
+    #[arg(long)]
+    target_lang: Option<String>,
+    #[arg(long)]
+    source_lang: Option<String>,
+    #[arg(long)]
+    expected_text: Option<String>,
+    #[arg(long, value_delimiter = ',', num_args = 1..=4)]
+    roi: Option<Vec<u32>>,
 }
 
 fn run() -> Result<bool> {
@@ -386,6 +440,65 @@ fn run() -> Result<bool> {
             let val = av_cli::audit::ocr_status_json(ocr_models_dir.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&val)?);
             Ok(true)
+        }
+        Commands::SetupOcr {
+            ocr_models_dir,
+            from_dir,
+            download,
+            force,
+            det_url,
+            rec_url,
+            dict_url,
+        } => {
+            let report = setup_ocr(&SetupOcrParams {
+                ocr_models_dir,
+                from_dir,
+                download,
+                force,
+                det_url,
+                rec_url,
+                dict_url,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(true)
+        }
+        Commands::CaptureHtml(args) => {
+            let a = *args;
+            let parsed_roi = match a.roi {
+                Some(v) if v.len() == 4 => Some([v[0], v[1], v[2], v[3]]),
+                Some(v) => {
+                    return Err(CliError::InvalidArgument(format!(
+                        "--roi expects 4 integers (x,y,w,h), got {}",
+                        v.len()
+                    )));
+                }
+                None => None,
+            };
+            let variants: Vec<HtmlViewportVariant> = match a.variants_json {
+                Some(ref raw) => serde_json::from_str(raw).map_err(|e| {
+                    CliError::InvalidArgument(format!("invalid --variants-json: {e}"))
+                })?,
+                None => Vec::new(),
+            };
+            let report = capture_html(&CaptureHtmlParams {
+                html_path: a.html_path,
+                out_dir: a.out_dir,
+                width: a.width,
+                height: a.height,
+                color_scheme: a.color_scheme,
+                query: a.query,
+                variants,
+                virtual_time_ms: a.virtual_time_ms,
+                timeout_ms: a.timeout_ms,
+                browser_bin: a.browser_bin,
+                check_l10n: a.check_l10n,
+                target_lang: a.target_lang,
+                source_lang: a.source_lang,
+                expected_text: a.expected_text,
+                roi: parsed_roi,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(report.passed)
         }
         Commands::Mcp { profile, ledger } => {
             mcp::run_stdio(profile, &ledger)?;

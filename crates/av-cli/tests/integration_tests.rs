@@ -683,8 +683,14 @@ fn mcp_l10n_profile_tools_and_plan_pending_to_stale() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(full_names.len(), 10);
-    for expected in ["av_check_l10n", "av_plan_l10n", "av_ocr_status"] {
+    assert_eq!(full_names.len(), 12);
+    for expected in [
+        "av_check_l10n",
+        "av_plan_l10n",
+        "av_ocr_status",
+        "av_setup_ocr",
+        "av_capture_html",
+    ] {
         assert!(full_names.contains(&expected));
     }
 
@@ -778,7 +784,9 @@ fn mcp_l10n_profile_tools_and_plan_pending_to_stale() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(l10n_names.len(), 8);
+    assert_eq!(l10n_names.len(), 10);
+    assert!(l10n_names.contains(&"av_setup_ocr"));
+    assert!(l10n_names.contains(&"av_capture_html"));
     assert!(!l10n_names.contains(&"av_diff_golden"));
     assert!(!l10n_names.contains(&"av_promote_golden"));
 
@@ -1104,4 +1112,438 @@ fn mcp_compact_summary_verbose_and_batch_image_paths() {
         batch_text_val["items"][2]["findings"][0]["rule_id"],
         "L10N_UNTRANSLATED_SOURCE"
     );
+}
+
+#[test]
+fn setup_ocr_offline_from_dir_and_mcp_validation() {
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("source_models");
+    let target_dir = dir.path().join("staged_ppocr_v4");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // Stage PaddleOCR-named files to test wildcard matching (*det*.onnx, *rec*.onnx, *keys*.txt)
+    std::fs::write(src_dir.join("ch_PP-OCRv4_det_infer.onnx"), b"\x08\x07dummy-det-onnx-model").unwrap();
+    std::fs::write(src_dir.join("ch_PP-OCRv4_rec_infer.onnx"), b"\x08\x07dummy-rec-onnx-model").unwrap();
+    let dict_content: String = (0..20).map(|i| format!("char_{i}\n")).collect();
+    std::fs::write(src_dir.join("ppocr_keys_v1.txt"), dict_content).unwrap();
+
+    let rep = av_cli::ocr_setup::setup_ocr(&av_cli::ocr_setup::SetupOcrParams {
+        ocr_models_dir: Some(target_dir.clone()),
+        from_dir: Some(src_dir.clone()),
+        download: false,
+        force: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    assert!(rep.created_dir);
+    assert!(target_dir.join("det.onnx").is_file());
+    assert!(target_dir.join("rec.onnx").is_file());
+    assert!(target_dir.join("ppocr_keys_v1.txt").is_file());
+    assert_eq!(
+        rep.staged_files,
+        vec![
+            "det.onnx".to_string(),
+            "rec.onnx".to_string(),
+            "ppocr_keys_v1.txt".to_string()
+        ]
+    );
+    assert_eq!(rep.files_status.len(), 4);
+    for name in ["det.onnx", "rec.onnx", "ppocr_keys_v1.txt"] {
+        let fs = rep.files_status.iter().find(|f| f.name == name).unwrap();
+        assert!(fs.present, "{name} should be present");
+        assert!(fs.valid, "{name} should be valid: {}", fs.detail);
+        assert!(fs.size_bytes > 0);
+    }
+    let dll_fs = rep
+        .files_status
+        .iter()
+        .find(|f| f.name == "onnxruntime.dll")
+        .unwrap();
+    assert!(!dll_fs.present);
+    assert!(!dll_fs.valid);
+    assert!(rep.status.det_model_path.is_some());
+    assert!(rep.status.rec_model_path.is_some());
+    assert!(rep.status.dict_path.is_some());
+    assert!(av_l10n::default_ocr_models_dir().is_some());
+
+    // Invalid HTML error page in another target dir must fail validation
+    let bad_src = dir.path().join("bad_src");
+    let bad_target = dir.path().join("bad_target");
+    std::fs::create_dir_all(&bad_src).unwrap();
+    std::fs::write(bad_src.join("det.onnx"), b"<!DOCTYPE html><html>404</html>").unwrap();
+    std::fs::write(bad_src.join("ppocr_keys_v1.txt"), b"short").unwrap();
+    let bad_rep = av_cli::ocr_setup::setup_ocr(&av_cli::ocr_setup::SetupOcrParams {
+        ocr_models_dir: Some(bad_target.clone()),
+        from_dir: Some(bad_src),
+        download: false,
+        force: false,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!bad_rep.ready);
+    assert!(!bad_rep.instructions.contains("runtime is ready"));
+    assert!(!bad_rep.files_status.iter().find(|f| f.name == "det.onnx").unwrap().valid);
+    assert!(!bad_rep.files_status.iter().find(|f| f.name == "ppocr_keys_v1.txt").unwrap().valid);
+
+    // Reject non-http(s) URLs in download mode before invoking curl
+    let bad_url_err = av_cli::ocr_setup::setup_ocr(&av_cli::ocr_setup::SetupOcrParams {
+        ocr_models_dir: Some(bad_target),
+        download: true,
+        force: true,
+        det_url: Some("-Kevil".into()),
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(bad_url_err.to_string().contains("http:// or https://"));
+
+    // Explicit non-existent directory passed to probe_paddle_dynamic must NOT fall back silently
+    let missing_explicit = dir.path().join("does_not_exist_ppocr");
+    let explicit_probe = av_l10n::probe_paddle_dynamic(Some(&missing_explicit));
+    assert!(explicit_probe.models_dir.is_none());
+
+    // MCP stdio test for av_setup_ocr
+    let ledger_path = dir.path().join("setup_ocr_ledger.redb");
+    let mcp_target = dir.path().join("mcp_ppocr_v4");
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "av_setup_ocr",
+            "arguments": {
+                "ocr_models_dir": mcp_target,
+                "from_dir": src_dir,
+                "download": false
+            }
+        }
+    });
+    let mut out = Vec::new();
+    let input = format!("{}\n", serde_json::to_string(&req).unwrap());
+    serve_io(
+        Cursor::new(input.as_bytes()),
+        &mut out,
+        AuditProfile::L10n,
+        &ledger_path,
+    )
+    .unwrap();
+    let resp: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+    assert_eq!(resp["result"]["isError"], false);
+    assert_eq!(
+        resp["result"]["structuredContent"]["staged_files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+fn create_mock_browser(dir: &Path, dark_png: &Path, light_png: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let script = dir.join("mock_browser.cmd");
+        let content = format!(
+            "@echo off\r\n\
+            setlocal enabledelayedexpansion\r\n\
+            set \"OUT=\"\r\n\
+            set \"SCHEME=0\"\r\n\
+            :loop\r\n\
+            if \"%~1\"==\"\" goto done\r\n\
+            set \"A=%~1\"\r\n\
+            if \"!A!\"==\"--screenshot\" (\r\n\
+              shift\r\n\
+              set \"OUT=%~1\"\r\n\
+            ) else if \"!A:~0,13!\"==\"--screenshot=\" (\r\n\
+              set \"OUT=!A:~13!\"\r\n\
+            ) else if \"!A!\"==\"preferredColorScheme=1\" (\r\n\
+              set \"SCHEME=1\"\r\n\
+            ) else if \"!A!\"==\"--blink-settings=preferredColorScheme=1\" (\r\n\
+              set \"SCHEME=1\"\r\n\
+            )\r\n\
+            shift\r\n\
+            goto loop\r\n\
+            :done\r\n\
+            if not defined OUT exit /b 1\r\n\
+            if \"!SCHEME!\"==\"1\" (\r\n\
+              copy /Y \"{}\" \"!OUT!\" >nul\r\n\
+            ) else (\r\n\
+              copy /Y \"{}\" \"!OUT!\" >nul\r\n\
+            )\r\n\
+            exit /b 0\r\n",
+            light_png.display(),
+            dark_png.display()
+        );
+        std::fs::write(&script, content).unwrap();
+        script
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("mock_browser.sh");
+        let content = format!(
+            "#!/bin/sh\n\
+            OUT=\"\"\n\
+            SCHEME=\"0\"\n\
+            for arg in \"$@\"; do\n\
+              case \"$arg\" in\n\
+                --screenshot=*) OUT=\"${{arg#--screenshot=}}\" ;;\n\
+                --blink-settings=preferredColorScheme=1) SCHEME=\"1\" ;;\n\
+              esac\n\
+            done\n\
+            [ -n \"$OUT\" ] || exit 1\n\
+            if [ \"$SCHEME\" = \"1\" ]; then\n\
+              cp \"{}\" \"$OUT\"\n\
+            else\n\
+              cp \"{}\" \"$OUT\"\n\
+            fi\n",
+            light_png.display(),
+            dark_png.display()
+        );
+        std::fs::write(&script, content).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+}
+
+#[test]
+fn capture_html_mock_and_real_browser_variants_blank_and_l10n() {
+    let dir = tempdir().unwrap();
+
+    // Verify URI encoding with spaces and query strings
+    let spaced_dir = dir.path().join("Tiandi Jie Project");
+    std::fs::create_dir_all(&spaced_dir).unwrap();
+    let html_path = spaced_dir.join("monitor page.html");
+    std::fs::write(
+        &html_path,
+        r#"<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; padding: 32px; background: #f4f6f8; color: #111827; font: 28px sans-serif; }
+  .card { border: 2px solid #2563eb; padding: 16px; border-radius: 8px; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #0f172a; color: #e2e8f0; }
+    .card { border-color: #38bdf8; }
+  }
+</style>
+</head>
+<body>
+  <div class="card">Status OK — Monitor</div>
+</body>
+</html>"#,
+    )
+    .unwrap();
+
+    let uri = av_cli::html_capture::path_to_file_uri(&html_path, Some("tab=overview")).unwrap();
+    assert!(uri.starts_with("file:///"));
+    assert!(uri.contains("Tiandi%20Jie%20Project/monitor%20page.html?tab=overview"));
+    assert!(!uri.contains("\\\\?\\"));
+
+    // Prepare rich dark & light PNGs (glyph-like strokes, not solid tofu blocks) + solid-black PNG
+    let mut rich_dark = image::RgbaImage::from_pixel(160, 80, image::Rgba([15, 23, 42, 255]));
+    let mut rich_light = image::RgbaImage::from_pixel(160, 80, image::Rgba([244, 246, 248, 255]));
+    for x in (16..100).step_by(6) {
+        for dy in 0..8 {
+            rich_dark.put_pixel(x, 20 + dy, image::Rgba([226, 232, 240, 255]));
+            rich_light.put_pixel(x, 20 + dy, image::Rgba([17, 24, 39, 255]));
+        }
+        for dx in 1..=2 {
+            rich_dark.put_pixel(x + dx, 20, image::Rgba([226, 232, 240, 255]));
+            rich_light.put_pixel(x + dx, 20, image::Rgba([17, 24, 39, 255]));
+        }
+        rich_dark.put_pixel(x + 2, 24, image::Rgba([226, 232, 240, 255]));
+        rich_light.put_pixel(x + 2, 24, image::Rgba([17, 24, 39, 255]));
+    }
+    let solid_black = image::RgbaImage::from_pixel(160, 80, image::Rgba([0, 0, 0, 255]));
+
+    let dark_png = dir.path().join("mock_dark.png");
+    let light_png = dir.path().join("mock_light.png");
+    let black_png = dir.path().join("mock_black.png");
+    rich_dark.save_with_format(&dark_png, image::ImageFormat::Png).unwrap();
+    rich_light.save_with_format(&light_png, image::ImageFormat::Png).unwrap();
+    solid_black.save_with_format(&black_png, image::ImageFormat::Png).unwrap();
+
+    let mock_ok = create_mock_browser(dir.path(), &dark_png, &light_png);
+    let blank_dir = dir.path().join("blank_mock");
+    std::fs::create_dir_all(&blank_dir).unwrap();
+    let mock_blank = create_mock_browser(&blank_dir, &black_png, &black_png);
+
+    // 1. Both variants + l10n check pass
+    let out_ok = dir.path().join("out_ok");
+    let rep_ok = av_cli::html_capture::capture_html(&av_cli::html_capture::CaptureHtmlParams {
+        html_path: html_path.clone(),
+        out_dir: Some(out_ok.clone()),
+        width: 1280,
+        height: 720,
+        color_scheme: "both".into(),
+        query: Some("tab=overview".into()),
+        browser_bin: Some(mock_ok.clone()),
+        check_l10n: true,
+        target_lang: Some("pt-BR".into()),
+        expected_text: Some("Status OK".into()),
+        roi: Some([8, 12, 120, 40]),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(rep_ok.passed, "expected capture_html to pass: {rep_ok:#?}");
+    assert_eq!(rep_ok.captures.len(), 2);
+    assert_eq!(rep_ok.captures[0].color_scheme, "dark");
+    assert_eq!(rep_ok.captures[1].color_scheme, "light");
+    assert!(rep_ok.captures[0].metrics.mean_luma < rep_ok.captures[1].metrics.mean_luma);
+    assert!(rep_ok.captures[0].l10n.is_some());
+    assert!(rep_ok.captures[0].png_path.is_file());
+    assert!(rep_ok.captures[1].png_path.is_file());
+
+    // 2. Solid black frame triggers VIS_SOLID_OR_BLANK_FRAME + Neon XHigh hint
+    let out_blank = dir.path().join("out_blank");
+    let rep_blank = av_cli::html_capture::capture_html(&av_cli::html_capture::CaptureHtmlParams {
+        html_path: html_path.clone(),
+        out_dir: Some(out_blank),
+        color_scheme: "dark".into(),
+        browser_bin: Some(mock_blank),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!rep_blank.passed);
+    assert!(rep_blank.failed_rules.contains(&"VIS_SOLID_OR_BLANK_FRAME".to_string()));
+    assert_eq!(rep_blank.recommended_model.model_id, "gemini-4-neon-xhigh");
+    assert!(!rep_blank.diagnostics.is_empty());
+    assert!(rep_blank.diagnostics[0].is_file());
+
+    // 3. MCP av_capture_html over stdio (compact payload when verbose=false)
+    let ledger_path = dir.path().join("html_mcp_ledger.redb");
+    let out_mcp = dir.path().join("out_mcp");
+    let mcp_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "av_capture_html",
+            "arguments": {
+                "html_path": html_path,
+                "out_dir": out_mcp,
+                "color_scheme": "both",
+                "browser_bin": mock_ok,
+                "check_l10n": true,
+                "target_lang": "pt-BR",
+                "expected_text": "Status OK",
+                "roi": [8, 12, 120, 40]
+            }
+        }
+    });
+    let mut mcp_out = Vec::new();
+    let mcp_in = format!("{}\n", serde_json::to_string(&mcp_req).unwrap());
+    serve_io(
+        Cursor::new(mcp_in.as_bytes()),
+        &mut mcp_out,
+        AuditProfile::Visual,
+        &ledger_path,
+    )
+    .unwrap();
+    let mcp_resp: Value = serde_json::from_str(String::from_utf8(mcp_out).unwrap().trim()).unwrap();
+    assert_eq!(mcp_resp["result"]["isError"], false);
+    assert_eq!(mcp_resp["result"]["structuredContent"]["passed"], true);
+    let compact_text = mcp_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!compact_text.contains('\n'));
+    let compact_json: Value = serde_json::from_str(compact_text).unwrap();
+    assert!(compact_json["captures"][0]["l10n"]["passed_rules"].as_u64().unwrap() >= 6);
+
+    // 4. Real Edge/Chrome smoke test if installed on host (verifies dark vs light media query & non-blank PNG)
+    if let Ok(real_browser) = av_cli::html_capture::resolve_headless_browser(None) {
+        let out_real = dir.path().join("out_real");
+        let rep_real = av_cli::html_capture::capture_html(&av_cli::html_capture::CaptureHtmlParams {
+            html_path,
+            out_dir: Some(out_real),
+            width: 800,
+            height: 480,
+            color_scheme: "both".into(),
+            virtual_time_ms: 800,
+            timeout_ms: 20_000,
+            browser_bin: Some(real_browser),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(rep_real.passed, "real headless capture failed: {rep_real:#?}");
+        assert_eq!(rep_real.captures.len(), 2);
+        assert!(rep_real.captures[0].png_path.is_file());
+        assert!(rep_real.captures[1].png_path.is_file());
+        assert!(
+            rep_real.captures[0].metrics.mean_luma < rep_real.captures[1].metrics.mean_luma,
+            "dark variant ({:.4}) should be darker than light variant ({:.4})",
+            rep_real.captures[0].metrics.mean_luma,
+            rep_real.captures[1].metrics.mean_luma
+        );
+    }
+}
+
+#[test]
+fn cli_setup_ocr_and_capture_html_timeout_isolated_pid() {
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("src_models");
+    let dst_dir = dir.path().join("dst_models");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(src_dir.join("det_v4.onnx"), b"\x08\x07det").unwrap();
+    std::fs::write(src_dir.join("rec_v4.onnx"), b"\x08\x07rec").unwrap();
+    let dict_content: String = (0..15).map(|i| format!("k{i}\n")).collect();
+    std::fs::write(src_dir.join("custom_dict.txt"), dict_content).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_agy-vision");
+    let setup_out = Command::new(exe)
+        .args([
+            "setup-ocr",
+            "--ocr-models-dir",
+            dst_dir.to_str().unwrap(),
+            "--from-dir",
+            src_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        setup_out.status.success(),
+        "setup-ocr CLI failed: {}",
+        String::from_utf8_lossy(&setup_out.stderr)
+    );
+    let setup_json: Value = serde_json::from_slice(&setup_out.stdout).unwrap();
+    assert_eq!(setup_json["staged_files"].as_array().unwrap().len(), 3);
+    assert!(dst_dir.join("det.onnx").is_file());
+    assert!(dst_dir.join("rec.onnx").is_file());
+    assert!(dst_dir.join("ppocr_keys_v1.txt").is_file());
+
+    // Timeout test using a hung mock script -> killed cleanly by spawned child PID
+    let html_file = dir.path().join("hang.html");
+    std::fs::write(&html_file, "<html><body>hang</body></html>").unwrap();
+
+    #[cfg(windows)]
+    let hang_bin = {
+        let p = dir.path().join("hang_browser.cmd");
+        std::fs::write(
+            &p,
+            "@echo off\r\npowershell -NoProfile -Command \"Start-Sleep -Seconds 4\"\r\n",
+        )
+        .unwrap();
+        p
+    };
+    #[cfg(not(windows))]
+    let hang_bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.path().join("hang_browser.sh");
+        std::fs::write(&p, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+
+    let err = av_cli::html_capture::capture_html(&av_cli::html_capture::CaptureHtmlParams {
+        html_path: html_file,
+        out_dir: Some(dir.path().join("hang_out")),
+        timeout_ms: 1_000,
+        browser_bin: Some(hang_bin),
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "unexpected error: {err}");
 }
