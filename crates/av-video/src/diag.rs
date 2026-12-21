@@ -30,15 +30,8 @@ impl BBox {
 /// Converts a buffer into a display-space sRGB `RgbaImage`.
 pub fn buffer_to_rgba_image(buf: &MmapRqaBuffer) -> RgbaImage {
     let (w, h) = (buf.width(), buf.height());
-    let mut img = RgbaImage::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let mut p = buf.read_rgba_srgb_u8(x, y);
-            p[3] = 255;
-            img.put_pixel(x, y, Rgba(p));
-        }
-    }
-    img
+    let raw = buf.to_rgb_opaque_rgba8_vec();
+    RgbaImage::from_raw(w, h, raw).expect("MmapRqaBuffer::to_rgb_opaque_rgba8_vec length matches w*h*4")
 }
 
 /// Maps normalized intensity `t` in `0.0..=1.0` to a high-contrast thermal RGB color.

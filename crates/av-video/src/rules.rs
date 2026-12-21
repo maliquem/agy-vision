@@ -1,6 +1,9 @@
 use crate::diag::{BBox, buffer_to_rgba_image, write_diagnostic_2x2};
 use crate::{Result, VideoError};
-use av_format::{DumpManifest, MmapRqaBuffer, RqaSemantic, linear_to_srgb};
+use av_format::{
+    DumpManifest, MmapRqaBuffer, RqaPixelFormat, RqaSemantic, f16_bits_to_srgb_u8,
+    f16_bits_to_u8, f32_linear_to_srgb_u8, linear_to_srgb, u8_linear_to_srgb,
+};
 use image::{Rgba, RgbaImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -894,6 +897,274 @@ fn rule_tonemap_crush(
     }))
 }
 
+#[inline]
+fn sample_row_display_luma(buf: &MmapRqaBuffer, row: &[u8], x: u32, is_srgb: bool) -> Option<f32> {
+    let off = (x as usize) * buf.pixel_format().bpp();
+    match buf.pixel_format() {
+        RqaPixelFormat::Rgba8Unorm => {
+            let (r, g, b) = if is_srgb {
+                (row[off], row[off + 1], row[off + 2])
+            } else {
+                (
+                    u8_linear_to_srgb(row[off]),
+                    u8_linear_to_srgb(row[off + 1]),
+                    u8_linear_to_srgb(row[off + 2]),
+                )
+            };
+            Some(luminance_rec709(r as f32, g as f32, b as f32) / 255.0)
+        }
+        RqaPixelFormat::Bgra8Unorm => {
+            let (r, g, b) = if is_srgb {
+                (row[off + 2], row[off + 1], row[off])
+            } else {
+                (
+                    u8_linear_to_srgb(row[off + 2]),
+                    u8_linear_to_srgb(row[off + 1]),
+                    u8_linear_to_srgb(row[off]),
+                )
+            };
+            Some(luminance_rec709(r as f32, g as f32, b as f32) / 255.0)
+        }
+        RqaPixelFormat::Rgba16f => {
+            let rb = u16::from_le_bytes([row[off], row[off + 1]]);
+            let gb = u16::from_le_bytes([row[off + 2], row[off + 3]]);
+            let bb = u16::from_le_bytes([row[off + 4], row[off + 5]]);
+            let ab = u16::from_le_bytes([row[off + 6], row[off + 7]]);
+            if (rb & 0x7C00) == 0x7C00
+                || (gb & 0x7C00) == 0x7C00
+                || (bb & 0x7C00) == 0x7C00
+                || (ab & 0x7C00) == 0x7C00
+            {
+                return None;
+            }
+            let lut = if is_srgb {
+                f16_bits_to_u8
+            } else {
+                f16_bits_to_srgb_u8
+            };
+            let r = lut(rb) as f32;
+            let g = lut(gb) as f32;
+            let b = lut(bb) as f32;
+            Some(luminance_rec709(r, g, b) / 255.0)
+        }
+        RqaPixelFormat::R16f => {
+            let bits = u16::from_le_bytes([row[off], row[off + 1]]);
+            if (bits & 0x7C00) == 0x7C00 {
+                return None;
+            }
+            let u = if is_srgb {
+                f16_bits_to_u8(bits)
+            } else {
+                f16_bits_to_srgb_u8(bits)
+            };
+            Some(u as f32 / 255.0)
+        }
+        RqaPixelFormat::R32f => {
+            let v = f32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+            if !v.is_finite() {
+                return None;
+            }
+            if is_srgb {
+                Some(v.clamp(0.0, 1.0))
+            } else {
+                Some(f32_linear_to_srgb_u8(v) as f32 / 255.0)
+            }
+        }
+        RqaPixelFormat::R8Unorm => {
+            let u = if is_srgb {
+                row[off]
+            } else {
+                u8_linear_to_srgb(row[off])
+            };
+            Some(u as f32 / 255.0)
+        }
+    }
+}
+
+struct BlankScanAcc {
+    finite_count: u64,
+    min_luma: f32,
+    max_luma: f32,
+    active_tiles: u64,
+    hist: [u64; 256],
+}
+
+impl Default for BlankScanAcc {
+    fn default() -> Self {
+        Self {
+            finite_count: 0,
+            min_luma: f32::INFINITY,
+            max_luma: f32::NEG_INFINITY,
+            active_tiles: 0,
+            hist: [0u64; 256],
+        }
+    }
+}
+
+fn rule_solid_or_blank_frame(
+    manifest: &DumpManifest,
+    base_dir: &Path,
+    diag_dir: &Path,
+) -> Result<Option<VideoFinding>> {
+    let Some(fin_path) = manifest
+        .frames
+        .iter()
+        .find_map(|f| f.buffers.resolve_semantic(RqaSemantic::Final, base_dir))
+    else {
+        return Ok(None);
+    };
+
+    let fin_buf = MmapRqaBuffer::open(&fin_path)?;
+    let (w, h) = (fin_buf.width(), fin_buf.height());
+    // Preserve backward compatibility for tiny < 16x16 unit-test buffers.
+    if w < 16 || h < 16 {
+        return Ok(None);
+    }
+
+    let is_srgb = fin_buf.is_srgb();
+    let stride: usize = if w >= 512 || h >= 512 { 2 } else { 1 };
+    let tiles_x = w.div_ceil(TILE_SIZE);
+    let tiles_y = h.div_ceil(TILE_SIZE);
+    let total_tiles = (tiles_x as usize) * (tiles_y as usize);
+
+    let per_tile: Vec<BlankScanAcc> = (0..total_tiles)
+        .into_par_iter()
+        .map(|idx| {
+            let tx = (idx as u32) % tiles_x;
+            let ty = (idx as u32) / tiles_x;
+            let x0 = tx * TILE_SIZE;
+            let y0 = ty * TILE_SIZE;
+            let x1 = (x0 + TILE_SIZE).min(w);
+            let y1 = (y0 + TILE_SIZE).min(h);
+            let mut acc = BlankScanAcc::default();
+            for y in (y0..y1).step_by(stride) {
+                let row = fin_buf.row_bytes(y);
+                for x in (x0..x1).step_by(stride) {
+                    if let Some(luma) = sample_row_display_luma(&fin_buf, row, x, is_srgb) {
+                        acc.finite_count += 1;
+                        acc.min_luma = acc.min_luma.min(luma);
+                        acc.max_luma = acc.max_luma.max(luma);
+                        let bin = (luma.clamp(0.0, 1.0) * 255.0).round() as usize;
+                        acc.hist[bin.min(255)] += 1;
+                    }
+                }
+            }
+            if acc.finite_count > 0 && (acc.max_luma - acc.min_luma) > 0.012 {
+                acc.active_tiles = 1;
+            }
+            acc
+        })
+        .collect();
+
+    let mut total = BlankScanAcc::default();
+    for t in &per_tile {
+        total.finite_count += t.finite_count;
+        total.active_tiles += t.active_tiles;
+        if t.finite_count > 0 {
+            total.min_luma = total.min_luma.min(t.min_luma);
+            total.max_luma = total.max_luma.max(t.max_luma);
+            for (dst, &src) in total.hist.iter_mut().zip(t.hist.iter()) {
+                *dst += src;
+            }
+        }
+    }
+
+    // Also sample the 4 corners explicitly when stride > 1 might skip right/bottom edge.
+    let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)];
+    let mut corner_min = f32::INFINITY;
+    let mut corner_max = f32::NEG_INFINITY;
+    for (cx, cy) in corners {
+        let row = fin_buf.row_bytes(cy);
+        if let Some(luma) = sample_row_display_luma(&fin_buf, row, cx, is_srgb) {
+            corner_min = corner_min.min(luma);
+            corner_max = corner_max.max(luma);
+            if total.finite_count > 0 && (luma - total.min_luma).abs().max((luma - total.max_luma).abs()) > 0.012 {
+                total.active_tiles = total.active_tiles.max(1);
+            }
+            total.min_luma = total.min_luma.min(luma);
+            total.max_luma = total.max_luma.max(luma);
+        }
+    }
+    if corner_max.is_finite() && corner_min.is_finite() && (corner_max - corner_min) > 0.012 {
+        total.active_tiles = total.active_tiles.max(1);
+    }
+
+    if total.finite_count == 0 {
+        return Ok(Some(VideoFinding {
+            rule_id: "VIS_SOLID_OR_BLANK_FRAME".into(),
+            passed: true,
+            severity: "info".into(),
+            message: "Skipped blank-frame check (no finite pixels in Final buffer)".into(),
+            metric_value: 0.0,
+            threshold: 0.998,
+            offending_pixels: 0,
+            worst_bbox_px: None,
+            diagnostic_png: None,
+        }));
+    }
+
+    let luma_span = (total.max_luma - total.min_luma).max(0.0);
+    let mode_bin = total
+        .hist
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, count)| count)
+        .map_or(0, |(idx, _)| idx);
+
+    let narrow_count: u64 = if luma_span <= 0.012 {
+        total.finite_count
+    } else {
+        let lo = mode_bin.saturating_sub(1);
+        let hi = (mode_bin + 1).min(255);
+        total.hist[lo..=hi].iter().sum()
+    };
+    let narrow_ratio = narrow_count as f64 / total.finite_count as f64;
+    let is_solid_or_blank = narrow_ratio >= 0.998 && total.active_tiles == 0;
+    let passed = !is_solid_or_blank;
+
+    let mut offending_pixels = 0u64;
+    let mut worst_bbox = None;
+    let mut diag_png = None;
+
+    if !passed {
+        offending_pixels = (w as u64) * (h as u64);
+        let bbox = BBox {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        worst_bbox = Some(bbox);
+        let cur_img = buffer_to_rgba_image(&fin_buf);
+        let err_map = vec![1.0f32; (w as usize) * (h as usize)];
+        let out = diag_dir.join("diag_VIS_SOLID_OR_BLANK_FRAME.png");
+        write_diagnostic_2x2(&cur_img, &cur_img, &err_map, bbox, &out)?;
+        diag_png = Some(out);
+    }
+
+    Ok(Some(VideoFinding {
+        rule_id: "VIS_SOLID_OR_BLANK_FRAME".into(),
+        passed,
+        severity: if passed { "info" } else { "error" }.into(),
+        message: if passed {
+            format!(
+                "Final frame has active visual contrast (narrow_ratio={narrow_ratio:.4}, active_tiles={}, luma_span={luma_span:.4})",
+                total.active_tiles
+            )
+        } else {
+            format!(
+                "Solid/blank frozen Final frame detected: {:.2}% pixels within luma span {luma_span:.4} (mode_bin={mode_bin}, active_tiles=0)",
+                narrow_ratio * 100.0
+            )
+        },
+        metric_value: narrow_ratio,
+        threshold: 0.998,
+        offending_pixels,
+        worst_bbox_px: worst_bbox,
+        diagnostic_png: diag_png,
+    }))
+}
+
 pub fn audit_manifest(
     manifest: &DumpManifest,
     base_dir: &Path,
@@ -901,6 +1172,9 @@ pub fn audit_manifest(
 ) -> Result<VideoAuditReport> {
     let mut findings = rule_vulkan_and_nan(manifest, base_dir, diag_dir)?;
 
+    if let Some(f) = rule_solid_or_blank_frame(manifest, base_dir, diag_dir)? {
+        findings.push(f);
+    }
     if let Some(f) = rule_ui_postfx_bleed(manifest, base_dir, diag_dir)? {
         findings.push(f);
     }

@@ -167,11 +167,18 @@ fn ui_postfx_bleed_reports_exact_bbox_and_2x2_diag_png() {
 fn ui_premultiplied_alpha_linear_passes_without_false_positive() {
     let dir = tempdir().unwrap();
     let (w, h) = (32u32, 32u32);
-    let scene = vec![[0.5f32, 0.25, 0.25, 1.0]; (w * h) as usize];
+    let mut scene = vec![[0.5f32, 0.25, 0.25, 1.0]; (w * h) as usize];
     // Premultiplied alpha 0.96: ui_rgb = straight * 0.96
     let ui = vec![[0.768f32, 0.192, 0.096, 0.96]; (w * h) as usize];
-    // Expected = ui_rgb + scene_rgb * (1.0 - 0.96)
-    let fin = vec![[0.768 + 0.5 * 0.04, 0.192 + 0.25 * 0.04, 0.096 + 0.25 * 0.04, 1.0]; (w * h) as usize];
+    let mut fin = vec![[0.768 + 0.5 * 0.04, 0.192 + 0.25 * 0.04, 0.096 + 0.25 * 0.04, 1.0]; (w * h) as usize];
+    // Vary right half of scene so Final is a non-blank frame while preserving exact premul math
+    for y in 0..h {
+        for x in w / 2..w {
+            let idx = (y * w + x) as usize;
+            scene[idx] = [0.1, 0.8, 0.9, 1.0];
+            fin[idx] = [0.768 + 0.1 * 0.04, 0.192 + 0.8 * 0.04, 0.096 + 0.9 * 0.04, 1.0];
+        }
+    }
 
     write_rqabuf_rgba16f(dir.path().join("post.rqabuf"), w, h, 0, RqaSemantic::ScenePostFx, 0, FLAG_TOP_LEFT_ORIGIN, &scene).unwrap();
     write_rqabuf_rgba16f(dir.path().join("ui.rqabuf"), w, h, 0, RqaSemantic::UiPlane, 0, FLAG_TOP_LEFT_ORIGIN | FLAG_PREMULTIPLIED_ALPHA, &ui).unwrap();
@@ -337,4 +344,81 @@ fn missing_declared_buffer_returns_error() {
         err.is_err(),
         "audit_manifest must fail when a declared buffer file is missing"
     );
+}
+
+#[test]
+fn solid_or_blank_frame_catches_black_white_solid_and_passes_starfield_and_micro() {
+    let dir = tempdir().unwrap();
+    let (w, h) = (64u32, 64u32);
+    let flags = FLAG_TOP_LEFT_ORIGIN | FLAG_SRGB;
+
+    for (label, color) in [
+        ("black", [0u8, 0, 0, 255]),
+        ("white", [255u8, 255, 255, 255]),
+        ("solid_gray", [90u8, 90, 90, 255]),
+    ] {
+        let sub = dir.path().join(label);
+        std::fs::create_dir_all(&sub).unwrap();
+        let px = vec![color; (w * h) as usize];
+        write_rqabuf_rgba8(sub.join("final.rqabuf"), w, h, 0, RqaSemantic::Final, 0, flags, &px).unwrap();
+        let m = write_manifest(
+            &sub,
+            r#"{
+                "schema_version": 1,
+                "project_id": "blank_proj",
+                "binary_blake3": "6666666666666666666666666666666666666666666666666666666666666666",
+                "scene_id": "blank_test",
+                "frames": [{ "frame_index": 0, "buffers": { "final": "final.rqabuf" } }]
+            }"#,
+        );
+        let rep = audit_manifest(&m, &sub, &sub).unwrap();
+        assert!(!rep.passed, "expected {label} frame to fail");
+        let f = rep
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "VIS_SOLID_OR_BLANK_FRAME")
+            .expect("VIS_SOLID_OR_BLANK_FRAME");
+        assert!(!f.passed);
+        assert!(sub.join("diag_VIS_SOLID_OR_BLANK_FRAME.png").is_file());
+    }
+
+    // Dark starfield: 99.6% black + 0.4% stars (16 pixels out of 4096) -> MUST PASS
+    let star_dir = dir.path().join("starfield");
+    std::fs::create_dir_all(&star_dir).unwrap();
+    let mut stars = vec![[0u8, 0, 0, 255]; (w * h) as usize];
+    for i in 0..16u32 {
+        let x = (i * 13 + 3) % w;
+        let y = (i * 7 + 5) % h;
+        stars[(y * w + x) as usize] = [255, 255, 255, 255];
+    }
+    write_rqabuf_rgba8(star_dir.join("final.rqabuf"), w, h, 0, RqaSemantic::Final, 0, flags, &stars).unwrap();
+    let m_star = write_manifest(
+        &star_dir,
+        r#"{
+            "schema_version": 1,
+            "project_id": "star_proj",
+            "binary_blake3": "6666666666666666666666666666666666666666666666666666666666666666",
+            "scene_id": "star_scene",
+            "frames": [{ "frame_index": 0, "buffers": { "final": "final.rqabuf" } }]
+        }"#,
+    );
+    let rep_star = audit_manifest(&m_star, &star_dir, &star_dir).unwrap();
+    assert!(rep_star.passed, "starfield should pass: {:#?}", rep_star.findings);
+
+    // Tiny 8x8 solid buffer must remain backward-compatible (rule skipped)
+    let micro_dir = dir.path().join("micro");
+    std::fs::create_dir_all(&micro_dir).unwrap();
+    write_rqabuf_rgba8(micro_dir.join("final.rqabuf"), 8, 8, 0, RqaSemantic::Final, 0, flags, &vec![[0u8, 0, 0, 255]; 64]).unwrap();
+    let m_micro = write_manifest(
+        &micro_dir,
+        r#"{
+            "schema_version": 1,
+            "project_id": "micro_proj",
+            "binary_blake3": "6666666666666666666666666666666666666666666666666666666666666666",
+            "scene_id": "micro_scene",
+            "frames": [{ "frame_index": 0, "buffers": { "final": "final.rqabuf" } }]
+        }"#,
+    );
+    let rep_micro = audit_manifest(&m_micro, &micro_dir, &micro_dir).unwrap();
+    assert!(rep_micro.passed);
 }
