@@ -13,7 +13,7 @@ use av_format::{
     RqaSemantic,
 };
 use av_video::{BBox, write_diagnostic_2x2};
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -116,26 +116,15 @@ fn luma_u8(p: [u8; 4]) -> f32 {
 
 fn buffer_to_rgba_preserve_alpha(buf: &MmapRqaBuffer) -> RgbaImage {
     let (w, h) = (buf.width(), buf.height());
-    let mut img = RgbaImage::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            img.put_pixel(x, y, Rgba(buf.read_rgba_srgb_u8(x, y)));
-        }
-    }
-    img
+    let raw = buf.to_rgba8_srgb_vec();
+    RgbaImage::from_raw(w, h, raw).expect("MmapRqaBuffer::to_rgba8_srgb_vec length matches w*h*4")
 }
 
 fn buffer_to_rgb_opaque(buf: &MmapRqaBuffer) -> RgbaImage {
     let (w, h) = (buf.width(), buf.height());
-    let mut img = RgbaImage::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let mut p = buf.read_rgba_srgb_u8(x, y);
-            p[3] = 255;
-            img.put_pixel(x, y, Rgba(p));
-        }
-    }
-    img
+    let raw = buf.to_rgb_opaque_rgba8_vec();
+    RgbaImage::from_raw(w, h, raw)
+        .expect("MmapRqaBuffer::to_rgb_opaque_rgba8_vec length matches w*h*4")
 }
 
 fn clamp_roi_bounds(w: u32, h: u32, roi: [u32; 4]) -> [u32; 4] {
@@ -520,36 +509,171 @@ fn extract_sheet_templates(sheet_paths: &[PathBuf]) -> Result<Vec<(f32, Vec<f32>
     Ok(templates)
 }
 
-fn count_cjk_stroke_crossings(mask: &RoiMask, bbox: BBox) -> u32 {
-    let mut total = 0u32;
-    for frac in [0.25f32, 0.5, 0.75] {
-        let y = bbox.y + ((bbox.height as f32 * frac) as u32).min(bbox.height.saturating_sub(1));
-        let mut prev = false;
-        for x in bbox.x..bbox.x + bbox.width {
-            let cur = mask.is_active_fg(x, y);
-            if cur != prev {
-                total += 1;
-                prev = cur;
+#[inline]
+fn is_defringed_core_fg(
+    img: &RgbaImage,
+    mask: &RoiMask,
+    x: u32,
+    y: u32,
+    bg_luma: f32,
+    bg_chroma: u8,
+) -> bool {
+    if !mask.is_active_fg(x, y) {
+        return false;
+    }
+    let p = img.get_pixel(x, y).0;
+    let dl = (luma_u8(p) - bg_luma).abs();
+    if dl < 0.28 {
+        return false;
+    }
+    let chroma = p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+    if dl < 0.45
+        && chroma > bg_chroma.saturating_add(45)
+        && (dl * 255.0) < (chroma as f32) * 0.95
+    {
+        return false;
+    }
+    true
+}
+
+fn split_cjk_candidate_boxes(
+    img: &RgbaImage,
+    mask: &RoiMask,
+    bbox: BBox,
+    bg_luma: f32,
+    bg_chroma: u8,
+) -> Vec<BBox> {
+    if bbox.width < 11 || bbox.height < 11 {
+        return Vec::new();
+    }
+    let x_start = bbox.x + bbox.width / 4;
+    let x_end = bbox.x + (bbox.width * 3) / 4;
+    let mid_x = bbox.x + bbox.width / 2;
+    let single_square = (bbox.width as f32 / bbox.height as f32) <= 1.28;
+    let mut best_split_x: Option<u32> = None;
+    let mut best_count = u32::MAX;
+    let mut best_dist = u32::MAX;
+
+    for x in x_start..x_end {
+        let mut col_core = 0u32;
+        let mut has_fringe = false;
+        for y in bbox.y..bbox.y + bbox.height {
+            if is_defringed_core_fg(img, mask, x, y, bg_luma, bg_chroma) {
+                col_core += 1;
+            } else if mask.is_active_fg(x, y) {
+                has_fringe = true;
             }
         }
-        if prev {
-            total += 1;
+        let is_valley = if single_square {
+            col_core == 0 && has_fringe
+        } else {
+            col_core <= 1
+        };
+        if is_valley {
+            let dist = x.abs_diff(mid_x);
+            if col_core < best_count || (col_core == best_count && dist < best_dist) {
+                best_count = col_core;
+                best_dist = dist;
+                best_split_x = Some(x);
+            }
+        }
+    }
+
+    if let Some(sx) = best_split_x {
+        let left_w = sx - bbox.x;
+        let right_x = sx + 1;
+        let right_w = (bbox.x + bbox.width).saturating_sub(right_x);
+        let mut out = Vec::new();
+        if left_w >= 11 {
+            out.extend(split_cjk_candidate_boxes(
+                img,
+                mask,
+                BBox {
+                    x: bbox.x,
+                    y: bbox.y,
+                    width: left_w,
+                    height: bbox.height,
+                },
+                bg_luma,
+                bg_chroma,
+            ));
+        }
+        if right_w >= 11 {
+            out.extend(split_cjk_candidate_boxes(
+                img,
+                mask,
+                BBox {
+                    x: right_x,
+                    y: bbox.y,
+                    width: right_w,
+                    height: bbox.height,
+                },
+                bg_luma,
+                bg_chroma,
+            ));
+        }
+        return out;
+    }
+
+    vec![bbox]
+}
+
+fn is_dense_cjk_2d_topology(
+    img: &RgbaImage,
+    mask: &RoiMask,
+    bbox: BBox,
+    bg_luma: f32,
+    bg_chroma: u8,
+) -> bool {
+    const SAMPLE_FRACS: [f32; 5] = [0.18, 0.34, 0.50, 0.66, 0.82];
+    let mut horiz_transitions = 0u32;
+    let mut vert_transitions = 0u32;
+    let mut horiz_multi_stroke_rows = 0u32;
+    let mut vert_multi_stroke_cols = 0u32;
+
+    for frac in SAMPLE_FRACS {
+        let y = bbox.y + ((bbox.height as f32 * frac) as u32).min(bbox.height.saturating_sub(1));
+        let mut prev_h = false;
+        let mut row_trans = 0u32;
+        for x in bbox.x..bbox.x + bbox.width {
+            let cur = is_defringed_core_fg(img, mask, x, y, bg_luma, bg_chroma);
+            if cur != prev_h {
+                row_trans += 1;
+                prev_h = cur;
+            }
+        }
+        if prev_h {
+            row_trans += 1;
+        }
+        horiz_transitions += row_trans;
+        if row_trans >= 4 {
+            horiz_multi_stroke_rows += 1;
         }
 
         let x = bbox.x + ((bbox.width as f32 * frac) as u32).min(bbox.width.saturating_sub(1));
         let mut prev_v = false;
+        let mut col_trans = 0u32;
         for y2 in bbox.y..bbox.y + bbox.height {
-            let cur = mask.is_active_fg(x, y2);
+            let cur = is_defringed_core_fg(img, mask, x, y2, bg_luma, bg_chroma);
             if cur != prev_v {
-                total += 1;
+                col_trans += 1;
                 prev_v = cur;
             }
         }
         if prev_v {
-            total += 1;
+            col_trans += 1;
+        }
+        vert_transitions += col_trans;
+        if col_trans >= 4 {
+            vert_multi_stroke_cols += 1;
         }
     }
-    total
+
+    horiz_multi_stroke_rows >= 2
+        && vert_multi_stroke_cols >= 2
+        && horiz_transitions >= 16
+        && vert_transitions >= 16
+        && (horiz_transitions + vert_transitions) >= 34
 }
 
 fn is_western_lang(target_lang: Option<&str>) -> bool {
@@ -594,7 +718,16 @@ fn char_similarity(a: &str, b: &str) -> f64 {
     1.0 - (dist as f64 / max_len as f64)
 }
 
-fn mark_bbox_in_error_map(error_map: &mut [f32], w: u32, h: u32, bbox: BBox, val: f32) {
+fn ensure_error_map(error_map: &mut Vec<f32>, w: u32, h: u32) -> &mut [f32] {
+    let len = (w as usize) * (h as usize);
+    if error_map.len() < len {
+        error_map.resize(len, 0.0);
+    }
+    error_map.as_mut_slice()
+}
+
+fn mark_bbox_in_error_map(error_map: &mut Vec<f32>, w: u32, h: u32, bbox: BBox, val: f32) {
+    let em = ensure_error_map(error_map, w, h);
     let x0 = bbox.x.min(w);
     let y0 = bbox.y.min(h);
     let x1 = bbox.x.saturating_add(bbox.width).min(w);
@@ -603,7 +736,7 @@ fn mark_bbox_in_error_map(error_map: &mut [f32], w: u32, h: u32, bbox: BBox, val
         for x in x0..x1 {
             if y == y0 || y + 1 == y1 || x == x0 || x + 1 == x1 {
                 let idx = (y as usize) * (w as usize) + (x as usize);
-                error_map[idx] = error_map[idx].max(val);
+                em[idx] = em[idx].max(val);
             }
         }
     }
@@ -631,7 +764,13 @@ fn push_l10n_finding(
     let diag_png = if !passed {
         let p = diag_dir.join(format!("diag_{rule_id}.png"));
         let bbox = worst_bbox.unwrap_or(BBox { x: 0, y: 0, width: w, height: h });
-        write_diagnostic_2x2(diag_ref_img, cur_img, error_map, bbox, &p)?;
+        let expected_len = (w as usize) * (h as usize);
+        if error_map.len() < expected_len {
+            let fallback = vec![0.0f32; expected_len];
+            write_diagnostic_2x2(diag_ref_img, cur_img, &fallback, bbox, &p)?;
+        } else {
+            write_diagnostic_2x2(diag_ref_img, cur_img, error_map, bbox, &p)?;
+        }
         diagnostics.push(p.clone());
         Some(p)
     } else {
@@ -909,7 +1048,7 @@ fn run_l10n_audit_core(
     audio_wav_path: Option<&Path>,
 ) -> Result<L10nAuditReport> {
     let cur_img = buffer_to_rgb_opaque(primary_buf);
-    let primary_raw = buffer_to_rgba_preserve_alpha(primary_buf);
+    let mut primary_raw_cache: Option<RgbaImage> = None;
     let (w, h) = cur_img.dimensions();
     let normalize_to_cur = |img: RgbaImage| -> RgbaImage {
         if img.dimensions() == (w, h) {
@@ -983,7 +1122,7 @@ fn run_l10n_audit_core(
 
     // --- Rule 1: L10N_UNTRANSLATED_SOURCE ---
     {
-        let mut error_map = vec![0.0f32; (w as usize) * (h as usize)];
+        let mut error_map: Vec<f32> = Vec::new();
         let mut offending_pixels = 0u64;
         let mut max_metric = 0.0f64;
         let mut worst_bbox: Option<BBox> = None;
@@ -1028,12 +1167,13 @@ fn run_l10n_audit_core(
                             0.0
                         };
                         if iou >= 0.90 {
+                            let em = ensure_error_map(&mut error_map, w, h);
                             for dy in 0..mask.rh {
                                 for dx in 0..mask.rw {
                                     let x = mask.rx + dx;
                                     let y = mask.ry + dy;
                                     if mask.is_active_fg(x, y) && ref_mask.is_active_fg(x, y) {
-                                        error_map[(y as usize) * (w as usize) + (x as usize)] = 1.0;
+                                        em[(y as usize) * (w as usize) + (x as usize)] = 1.0;
                                     }
                                 }
                             }
@@ -1095,6 +1235,8 @@ fn run_l10n_audit_core(
             // (c) source_glyph_sheets NCC + dense CJK stroke topology
             if !sheet_templates.is_empty() || is_western_lang(l10n.target_lang.as_deref()) {
                 let bg = dominant_bg_rgb(&cur_img, mask.rx, mask.ry, mask.rw, mask.rh);
+                let bg_luma = luma_u8([bg[0], bg[1], bg[2], 255]);
+                let bg_chroma = bg[0].max(bg[1]).max(bg[2]) - bg[0].min(bg[1]).min(bg[2]);
                 let comps = find_fg_components(mask, 6, 6);
                 let mut dense_cjk_comps = 0u32;
                 let mut dense_bbox: Option<BBox> = None;
@@ -1129,13 +1271,27 @@ fn run_l10n_audit_core(
                         && bbox.width >= 11
                         && bbox.height >= 11
                     {
-                        let aspect = bbox.width as f32 / bbox.height as f32;
-                        let fill = *count as f32 / (bbox.width * bbox.height) as f32;
-                        if (0.78..=1.28).contains(&aspect) && (0.25..=0.75).contains(&fill) {
-                            let crossings = count_cjk_stroke_crossings(mask, *bbox);
-                            if crossings >= 20 {
+                        let sub_boxes =
+                            split_cjk_candidate_boxes(&cur_img, mask, *bbox, bg_luma, bg_chroma);
+                        for sub in sub_boxes {
+                            let aspect = sub.width as f32 / sub.height as f32;
+                            if !(0.78..=1.28).contains(&aspect) {
+                                continue;
+                            }
+                            let mut sub_fg_count = 0u64;
+                            for y in sub.y..sub.y + sub.height {
+                                for x in sub.x..sub.x + sub.width {
+                                    if mask.is_active_fg(x, y) {
+                                        sub_fg_count += 1;
+                                    }
+                                }
+                            }
+                            let fill = sub_fg_count as f32 / (sub.width * sub.height) as f32;
+                            if (0.25..=0.75).contains(&fill)
+                                && is_dense_cjk_2d_topology(&cur_img, mask, sub, bg_luma, bg_chroma)
+                            {
                                 dense_cjk_comps += 1;
-                                dense_bbox.get_or_insert(*bbox);
+                                dense_bbox.get_or_insert(sub);
                             }
                         }
                     }
@@ -1181,7 +1337,7 @@ fn run_l10n_audit_core(
 
     // --- Rule 2: L10N_EXPECTED_TEXT_MISMATCH ---
     {
-        let mut error_map = vec![0.0f32; (w as usize) * (h as usize)];
+        let mut error_map: Vec<f32> = Vec::new();
         let mut offending_pixels = 0u64;
         let mut worst_ratio = 1.0f64;
         let mut worst_bbox: Option<BBox> = None;
@@ -1319,7 +1475,7 @@ fn run_l10n_audit_core(
 
     // --- Rule 3: L10N_BOX_OVERFLOW_CLIP ---
     {
-        let mut error_map = vec![0.0f32; (w as usize) * (h as usize)];
+        let mut error_map: Vec<f32> = Vec::new();
         let mut offending_pixels = 0u64;
         let mut worst_bbox: Option<BBox> = None;
         let mut worst_box_id: Option<String> = None;
@@ -1367,7 +1523,6 @@ fn run_l10n_audit_core(
                         || max_h_lim.is_some_and(|ly| y >= ly);
                     if in_ring || past_prepared {
                         box_over += 1;
-                        error_map[(y as usize) * (w as usize) + (x as usize)] = 1.0;
                         min_ox = min_ox.min(x);
                         min_oy = min_oy.min(y);
                         max_ox = max_ox.max(x);
@@ -1377,6 +1532,26 @@ fn run_l10n_audit_core(
             }
 
             if box_over >= 4 {
+                let em = ensure_error_map(&mut error_map, w, h);
+                for dy in 0..mask.rh {
+                    for dx in 0..mask.rw {
+                        let x = mask.rx + dx;
+                        let y = mask.ry + dy;
+                        if !mask.is_active_fg(x, y) {
+                            continue;
+                        }
+                        let in_ring = inset > 0
+                            && (dx < inset
+                                || dx >= mask.rw.saturating_sub(inset)
+                                || dy < inset
+                                || dy >= mask.rh.saturating_sub(inset));
+                        let past_prepared = max_w_lim.is_some_and(|lx| x >= lx)
+                            || max_h_lim.is_some_and(|ly| y >= ly);
+                        if in_ring || past_prepared {
+                            em[(y as usize) * (w as usize) + (x as usize)] = 1.0;
+                        }
+                    }
+                }
                 offending_pixels += box_over;
                 if worst_box_id.is_none() {
                     worst_bbox = Some(BBox::from_min_max(min_ox, min_oy, max_ox, max_oy));
@@ -1409,7 +1584,7 @@ fn run_l10n_audit_core(
 
     // --- Rule 4: L10N_MOJIBAKE_GARBLED_GLYPH ---
     {
-        let mut error_map = vec![0.0f32; (w as usize) * (h as usize)];
+        let mut error_map: Vec<f32> = Vec::new();
         let mut offending_pixels = 0u64;
         let mut max_metric = 0.0f64;
         let mut worst_bbox: Option<BBox> = None;
@@ -1596,7 +1771,7 @@ fn run_l10n_audit_core(
 
     // --- Rule 5: L10N_LINE_OVERLAP_EMPTY ---
     {
-        let mut error_map = vec![0.0f32; (w as usize) * (h as usize)];
+        let mut error_map: Vec<f32> = Vec::new();
         let mut offending_pixels = 0u64;
         let mut max_metric = 0.0f64;
         let mut worst_bbox: Option<BBox> = None;
@@ -1734,14 +1909,13 @@ fn run_l10n_audit_core(
 
     // --- Rule 6: L10N_TEXTURE_ALPHA_HALO ---
     {
-        let mut error_map = vec![0.0f32; (w as usize) * (h as usize)];
+        let mut error_map: Vec<f32> = Vec::new();
         let mut offending_pixels = 0u64;
         let mut metric_val = 0.0f64;
         let mut worst_bbox: Option<BBox> = None;
         let mut worst_box_id: Option<String> = None;
         let mut reason: Option<String> = None;
 
-        let alpha_src = ui_raw.as_ref().unwrap_or(&primary_raw);
         let has_ui_plane = ui_raw.is_some() || primary_buf.semantic() == RqaSemantic::UiPlane;
 
         for (i, b) in boxes.iter().enumerate() {
@@ -1752,6 +1926,12 @@ fn run_l10n_audit_core(
             if !check_alpha {
                 continue;
             }
+
+            let alpha_src = if let Some(ref ui) = ui_raw {
+                ui
+            } else {
+                primary_raw_cache.get_or_insert_with(|| buffer_to_rgba_preserve_alpha(primary_buf))
+            };
 
             let [rx, ry, rw, rh] = clamp_roi_bounds(alpha_src.width(), alpha_src.height(), b.roi);
             let area = (rw as u64) * (rh as u64);
@@ -1781,11 +1961,12 @@ fn run_l10n_audit_core(
                 && above_60 == 0
                 && mode != Some("standard")
             {
+                let em = ensure_error_map(&mut error_map, w, h);
                 for y in ry..ry + rh {
                     for x in rx..rx + rw {
                         let a = alpha_src.get_pixel(x, y).0[3] as f32 / 255.0;
                         if a > 0.02 {
-                            error_map[(y as usize) * (w as usize) + (x as usize)] = 1.0;
+                            em[(y as usize) * (w as usize) + (x as usize)] = 1.0;
                         }
                     }
                 }
@@ -1842,6 +2023,7 @@ fn run_l10n_audit_core(
                     || (has_ui_plane && matches!(b.role.as_deref(), Some("graphic") | Some("subtitle")));
 
                 if has_glyphs && halo_ratio >= 0.60 && should_flag {
+                    let em = ensure_error_map(&mut error_map, w, h);
                     for y in ry..ry + rh {
                         for x in rx..rx + rw {
                             let [r, g, bl, a] = alpha_src.get_pixel(x, y).0;
@@ -1850,7 +2032,7 @@ fn run_l10n_audit_core(
                                     || (r >= 251 && g <= 4 && bl >= 251)
                                     || (r <= 4 && g >= 251 && bl <= 4))
                             {
-                                error_map[(y as usize) * (w as usize) + (x as usize)] = 1.0;
+                                em[(y as usize) * (w as usize) + (x as usize)] = 1.0;
                             }
                         }
                     }
@@ -1893,7 +2075,7 @@ fn run_l10n_audit_core(
         let sync_enabled = (!fmv_cues.is_empty() && l10n.audio_time_ms.is_some())
             || (has_subtitle_box && audio_buf.is_some());
 
-        let mut error_map = vec![0.0f32; (w as usize) * (h as usize)];
+        let mut error_map: Vec<f32> = Vec::new();
         let mut offending_pixels = 0u64;
         let mut metric_val = 0.0f64;
         let mut worst_bbox: Option<BBox> = None;

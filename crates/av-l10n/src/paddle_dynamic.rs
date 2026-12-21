@@ -1129,7 +1129,7 @@ mod tests {
     #[test]
     fn cli_fallback_times_out_cleanly_without_hanging() {
         #[cfg(windows)]
-        let cmd = "powershell -NoProfile -Command \"Start-Sleep -Seconds 30\"".to_string();
+        let cmd = "powershell -NoProfile -Command \"Start-Sleep -Seconds 30; #\"".to_string();
         #[cfg(not(windows))]
         let cmd = "sh -c \"sleep 30\"".to_string();
 

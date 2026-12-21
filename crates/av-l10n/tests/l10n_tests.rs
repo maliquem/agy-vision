@@ -1084,3 +1084,228 @@ fn srt_parser_handles_multibyte_utf8_in_ms_without_panic() {
     assert_eq!(cues[0].end_ms, 4250);
     assert_eq!(cues[0].text, "Válido");
 }
+
+/// Draws a 14x14 multi-stroke CJK ideograph bitmap (4 horizontal bars + 4 vertical bars).
+fn draw_dense_cjk_ideograph(img: &mut RgbaImage, x0: u32, y0: u32, color: [u8; 4], variant: u8) {
+    // Outer square / radical frame strokes + interior grid bars
+    for i in 0..14 {
+        img.put_pixel(x0 + i, y0 + 1, Rgba(color));
+        img.put_pixel(x0 + i, y0 + 12, Rgba(color));
+        img.put_pixel(x0 + 1, y0 + i, Rgba(color));
+        img.put_pixel(x0 + 12, y0 + i, Rgba(color));
+    }
+    // Interior horizontal strokes
+    for x in 1..13 {
+        img.put_pixel(x0 + x, y0 + 4, Rgba(color));
+        img.put_pixel(x0 + x, y0 + 8, Rgba(color));
+    }
+    // Interior vertical strokes
+    for y in 1..13 {
+        img.put_pixel(x0 + 5, y0 + y, Rgba(color));
+        if variant % 2 == 0 {
+            img.put_pixel(x0 + 9, y0 + y, Rgba(color));
+        } else if y < 10 {
+            img.put_pixel(x0 + 8, y0 + y, Rgba(color));
+        }
+    }
+}
+
+#[test]
+fn rule1_cleartype_latin_pairs_pass_and_cjk_2d_bitmaps_trigger() {
+    let dir = tempdir().unwrap();
+    let (w, h) = (260u32, 80u32);
+    let bg = [20u8, 30, 70, 255];
+    let fg = [245u8, 245, 245, 255];
+    // High-chroma low-luma ClearType RGB subpixel fringe bridge (dl ~ 0.19 < 0.28)
+    let fringe = [165u8, 25, 45, 255];
+
+    // 1. Synthetic ClearType-bridged Latin pairs: "Gu", "fi", "fl", "rn", "Wm", "0***"
+    let mut latin = make_box_bg(w, h, bg);
+    let mut draw_glyph = |x0: u32, y0: u32, rows: &[&str]| {
+        for (dy, row) in rows.iter().enumerate() {
+            for (dx, ch) in row.chars().enumerate() {
+                if ch == '#' {
+                    latin.put_pixel(x0 + dx as u32, y0 + dy as u32, Rgba(fg));
+                } else if ch == '~' {
+                    latin.put_pixel(x0 + dx as u32, y0 + dy as u32, Rgba(fringe));
+                }
+            }
+        }
+    };
+
+    // "Gu" (13x12 with 1px ClearType fringe bridging G and u)
+    draw_glyph(16, 20, &[
+        ".#####.......",
+        "##...##......",
+        "##...........",
+        "##...........",
+        "##..###~#...#",
+        "##...##~#...#",
+        "##...##~#...#",
+        "##...##~#...#",
+        "##...##~#...#",
+        ".#####..#####",
+        "............#",
+        ".............",
+    ]);
+    // "fi" (12x12 with ClearType bridge)
+    draw_glyph(36, 20, &[
+        "...###...#...",
+        "..##.#.......",
+        "..##.........",
+        ".#####~..#...",
+        "..##.....#...",
+        "..##.....#...",
+        "..##.....#...",
+        "..##.....#...",
+        "..##.....#...",
+        "..##.....#...",
+        ".............",
+        ".............",
+    ]);
+    // "fl" (12x12 with ClearType bridge)
+    draw_glyph(54, 20, &[
+        "...###..##...",
+        "..##.#..##...",
+        "..##....##...",
+        ".#####~~##...",
+        "..##....##...",
+        "..##....##...",
+        "..##....##...",
+        "..##....##...",
+        "..##....##...",
+        "..##....##...",
+        ".............",
+        ".............",
+    ]);
+    // "rn" (13x12 with ClearType bridge)
+    draw_glyph(72, 20, &[
+        ".............",
+        ".............",
+        ".............",
+        ".#.###~#####.",
+        ".###..~##..##",
+        ".##...~##..##",
+        ".##....##..##",
+        ".##....##..##",
+        ".##....##..##",
+        ".##....##..##",
+        ".............",
+        ".............",
+    ]);
+    // "Wm" (19x12 with ClearType bridge)
+    draw_glyph(92, 20, &[
+        "#...#...#..........",
+        "#...#...#..........",
+        "#..###..#..........",
+        ".#.#.#.#.~###.###..",
+        ".#.#.#.#.~#..#..#..",
+        ".#.#.#.#..#..#..#..",
+        "..##.##...#..#..#..",
+        "..##.##...#..#..#..",
+        "..#...#...#..#..#..",
+        "..#...#...#..#..#..",
+        "...................",
+        "...................",
+    ]);
+    // "0***" (24x12 with ClearType bridges)
+    draw_glyph(120, 20, &[
+        ".####...................",
+        "##..##~.#.#~.#.#~.#.#...",
+        "##..##~.###~.###~.###...",
+        "##..##~#.#.#~#.#.#~#.#.#",
+        "##..##~.###~.###~.###...",
+        "##..##~.#.#~.#.#~.#.#...",
+        "##..##..................",
+        "##..##..................",
+        ".####...................",
+        "........................",
+        "........................",
+        "........................",
+    ]);
+    save_png(&latin, &dir.path().join("latin_cleartype.png"));
+
+    let western_l10n = L10nSpec {
+        target_lang: Some("en-US".into()),
+        enable_paddle_ocr: false,
+        expected_boxes: vec![ExpectedTextBox {
+            box_id: Some("ui_latin".into()),
+            roi: Some([8, 12, 240, 48]),
+            border_inset_px: 2,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let latin_rep = audit_manifest_l10n(
+        &make_l10n_manifest(dir.path(), "latin_cleartype.png", western_l10n.clone()),
+        dir.path(),
+        dir.path(),
+    )
+    .unwrap();
+    let f1_latin = find_rule(&latin_rep, "L10N_UNTRANSLATED_SOURCE");
+    assert!(
+        f1_latin.passed && f1_latin.offending_pixels == 0,
+        "ClearType Latin pairs must pass with 0 hits: {f1_latin:#?}"
+    );
+    assert!(latin_rep.diagnostics.is_empty());
+
+    // 2. Multi-stroke CJK ideograph bitmaps (古剑, 奇谭, 天地) MUST trigger Rule 1
+    let mut cjk = make_box_bg(w, h, bg);
+    draw_dense_cjk_ideograph(&mut cjk, 18, 22, fg, 0); // 古
+    draw_dense_cjk_ideograph(&mut cjk, 35, 22, fg, 1); // 剑
+    draw_dense_cjk_ideograph(&mut cjk, 56, 22, fg, 0); // 奇
+    draw_dense_cjk_ideograph(&mut cjk, 73, 22, fg, 1); // 谭
+    draw_dense_cjk_ideograph(&mut cjk, 94, 22, fg, 0); // 天
+    draw_dense_cjk_ideograph(&mut cjk, 111, 22, fg, 1); // 地
+    save_png(&cjk, &dir.path().join("cjk_bitmaps.png"));
+
+    let cjk_rep = audit_manifest_l10n(
+        &make_l10n_manifest(dir.path(), "cjk_bitmaps.png", western_l10n.clone()),
+        dir.path(),
+        dir.path(),
+    )
+    .unwrap();
+    let f1_cjk = find_rule(&cjk_rep, "L10N_UNTRANSLATED_SOURCE");
+    assert!(!f1_cjk.passed, "multi-stroke CJK bitmaps must fail Rule 1");
+    assert_valid_png(f1_cjk.diagnostic_png.as_ref().unwrap());
+
+    // 3. Left-right radical square CJK glyph (14x14) with 1px core connection across middle valley
+    //    must NOT be falsely split & dropped as a ClearType Latin pair.
+    let mut lr_cjk = make_box_bg(w, h, bg);
+    for gx in [20u32, 42u32] {
+        // Left radical (cols 0..6): 3 horiz bars + 2 vert strokes
+        for y in [1usize, 5, 9, 12] {
+            for x in 0..=5 {
+                lr_cjk.put_pixel(gx + x as u32, 22 + y as u32, Rgba(fg));
+            }
+        }
+        for y in 1..=12 {
+            lr_cjk.put_pixel(gx + 1, 22 + y, Rgba(fg));
+            lr_cjk.put_pixel(gx + 4, 22 + y, Rgba(fg));
+        }
+        // Single 1px core bridge at col 6, row 5 connecting left & right radicals (col_core == 1)
+        lr_cjk.put_pixel(gx + 6, 27, Rgba(fg));
+        // Right radical (cols 7..13): 3 horiz bars + 2 vert strokes
+        for y in [1usize, 5, 9, 12] {
+            for x in 7..=13 {
+                lr_cjk.put_pixel(gx + x as u32, 22 + y as u32, Rgba(fg));
+            }
+        }
+        for y in 1..=12 {
+            lr_cjk.put_pixel(gx + 8, 22 + y, Rgba(fg));
+            lr_cjk.put_pixel(gx + 12, 22 + y, Rgba(fg));
+        }
+    }
+    save_png(&lr_cjk, &dir.path().join("lr_cjk.png"));
+    let lr_rep = audit_manifest_l10n(
+        &make_l10n_manifest(dir.path(), "lr_cjk.png", western_l10n),
+        dir.path(),
+        dir.path(),
+    )
+    .unwrap();
+    assert!(
+        !find_rule(&lr_rep, "L10N_UNTRANSLATED_SOURCE").passed,
+        "1px-connected left-right CJK radicals must still trigger Rule 1"
+    );
+}
