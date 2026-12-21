@@ -11,7 +11,7 @@ O workspace é compilado para o toolchain `x86_64-pc-windows-gnullvm` (configura
 | Crate | Responsabilidade | Principais módulos / dependências |
 | :--- | :--- | :--- |
 | `av-format` | Contrato `.rqabuf` + leitura transparente de `.png`, mmap zero-copy (`MmapRqaBuffer`), conversões sRGB/linear, parser `DumpManifest` (incluindo bloco opcional `l10n`), BLAKE3 puro | `bytemuck`, `half`, `image` (PNG), `memmap2`, `serde`, `serde_json` |
-| `av-video` | Auditoria paralela por tiles `64x64`, 6 regras determinísticas de renderização, diff golden e pranchas PNG 2×2 | `rayon`, `image` (PNG only), `av-format` |
+| `av-video` | Auditoria paralela por tiles `64x64`, 7 regras determinísticas de renderização, diff golden e pranchas PNG 2×2 | `rayon`, `image` (PNG only), `av-format` |
 | `av-audio` | Leitura/escrita IEEE Float32 pré-clamp (com fallback PCM) e 4 regras DSP determinísticas | `hound`, `realfft`, `av-format` |
 | `av-l10n` | QA determinístico de localização/tradução de jogos: 7 regras `L10N_*`, PaddleOCR v4 ONNX dinâmico (`load-dynamic`, zero `cc`) + Stage 0 pure-Rust + ponte `gametrans` | `ort` (`load-dynamic`), `libloading`, `rayon`, `image`, `av-format`, `av-video`, `av-audio` |
 | `av-cli` | Binário `agy-vision`, subcomandos CLI, FSM anti-atalho em `qa_ledger.redb`, gerador HTML e servidor MCP `stdio` (10 tools) | `clap`, `redb`, `postcard`, `av-format`, `av-video`, `av-audio`, `av-l10n` |
@@ -219,6 +219,7 @@ Cada buffer é processado em tiles `64x64` em paralelo via `rayon` e agregado em
 | :--- | :--- | :--- |
 | `VIS_VULKAN_VALIDATION` | Sempre avaliada | Falha se `telemetry.validation_errors > 0`. |
 | `VIS_NAN_GEOMETRY` | Sempre avaliada (telemetria + buffers float `RGBA16F`/`R32F`/`R16F`) | Falha se `telemetry.nan_vertex_rejections > 0` ou se qualquer pixel de buffer float contiver `NaN`/`Inf`. |
+| `VIS_SOLID_OR_BLANK_FRAME` | `final` (`w >= 16`, `h >= 16`) | Falha se `>= 99.8%` dos pixels finitos estiverem dentro de span de luminância `<= 0.012` e `active_tiles == 0` (captura telas pretas/brancas/sólidas travadas sem falsos positivos em starfields/UI com contraste `>= 0.2%`). |
 | `VIS_UI_POSTFX_BLEED` | `frame_graph_order` e/ou `ui_plane` + `scene_postfx` + `final` | Falha se houver pass de pós-FX (`bloom`, `ao`, `ssao`, `hbao`, `fog`, `tonemap`, `dof`, `postfx`, etc.) após `ui*` no frame graph, ou se pixels opacos da UI (`alpha >= 0.95`) divergirem da composição esperada por mais de `3/255`. |
 | `VIS_AO_OVER_FOG` | `fog_trans` + (`ao_raw` ou `scene_raw` + `scene_postfx`) | Sob fog denso (`fog_trans <= 0.20`), falha se a atenuação de AO ou o escurecimento residual exceder `fog_trans + 0.05`. |
 | `VIS_TEMPORAL_FLICKER` | `scene_static: true` e `frames.len() >= 2` com `final` | Compara `final` dos frames `0` e `1`; falha se qualquer pixel divergir acima de `3/255`. |
@@ -358,14 +359,14 @@ Perfis suportados via `--profile`:
 
 | Tool | Obrigatórios | Opcionais | Descrição |
 | :--- | :--- | :--- | :--- |
-| `av_suite_status` | `project_id` | `ledger_path`, `binary_path` | Revalida o BLAKE3 do binário no disco e retorna o estado FSM das cenas em `qa_ledger.redb`. |
-| `av_run_scene` | `manifest_path` | `ledger_path`, `diag_out_dir`, `profile`, `exec_command` | Executa comando opcional, audita o manifesto, grava o resultado no ledger e retorna o relatório. |
-| `av_run_batch` | `manifests` | `ledger_path`, `diag_out_dir`, `profile` | Pré-registra e audita uma lista de manifestos no ledger. |
-| `av_check_dump` | `manifest_path` | `diag_out_dir`, `profile` | Auditoria stateless de um manifesto (vídeo, áudio, `l10n`, PNGs 2×2 e `recommended_model` alinhado ao `model-router`). |
-| `av_diff_golden` | `manifest_path` | `ledger_path`, `project_id`, `scene_id`, `diag_out_dir` | Compara o buffer `final` atual contra o golden promovido (gera `diag_GOLDEN_DIFF_<scene>.png` em divergências). |
+| `av_suite_status` | `project_id` | `ledger_path`, `binary_path`, `verbose` | Revalida o BLAKE3 do binário no disco e retorna o estado FSM das cenas em `qa_ledger.redb`. |
+| `av_run_scene` | `manifest_path` | `ledger_path`, `diag_out_dir`, `profile`, `exec_command`, `verbose` | Executa comando opcional, audita o manifesto, grava o resultado no ledger e retorna o relatório. |
+| `av_run_batch` | `manifests` | `ledger_path`, `diag_out_dir`, `profile`, `verbose` | Pré-registra e audita uma lista de manifestos no ledger. |
+| `av_check_dump` | `manifest_path` | `diag_out_dir`, `profile`, `verbose` | Auditoria stateless de um manifesto (vídeo, áudio, `l10n`, PNGs 2×2 e `recommended_model` alinhado ao `model-router`). |
+| `av_diff_golden` | `manifest_path` | `ledger_path`, `project_id`, `scene_id`, `diag_out_dir`, `verbose` | Compara o buffer `final` atual contra o golden promovido (gera `diag_GOLDEN_DIFF_<scene>.png` em divergências). |
 | `av_promote_golden` | `manifest_path` | `ledger_path`, `project_id`, `scene_id` | Promove o buffer `final` validado como referência golden em `qa_ledger.redb`. |
 | `av_build_gallery` | `project_id`, `output_html` | `ledger_path`, `binary_path` | Revalida BLAKE3 no disco, aplica o gate anti-atalho da FSM e gera `gallery.html`. |
-| `av_check_l10n` | — (`manifest_path` ou `image_path`) | `expected_text`, `source_text`, `roi`, `prepared_json_path`, `font_widths_path`, `reference_untranslated_path`, `source_glyph_sheets`, `fmv_manifest_path`, `audio_time_ms`, `allow_eastern_chars`, `enable_paddle_ocr`, `diag_out_dir`, etc. | Executa as 7 regras `L10N_*` + PaddleOCR dinâmico opcional sobre manifesto ou `.png`/`.rqabuf` direto, gera pranchas 2×2 `diag_L10N_*.png` e emite `recommended_model` (`gemini-helium-medium` quando limpo, `gemini-helium-high` / `gemini-4-hydrogen-high` em falhas `L10N_*`). |
+| `av_check_l10n` | — (`manifest_path`, `image_path` ou `image_paths`) | `image_paths`, `expected_text`, `source_text`, `roi`, `prepared_json_path`, `font_widths_path`, `reference_untranslated_path`, `source_glyph_sheets`, `fmv_manifest_path`, `audio_time_ms`, `allow_eastern_chars`, `enable_paddle_ocr`, `diag_out_dir`, `verbose`, etc. | Executa as 7 regras `L10N_*` + PaddleOCR dinâmico opcional sobre manifesto, `.png`/`.rqabuf` direto ou lote `image_paths`, gera pranchas 2×2 `diag_L10N_*.png` e emite `recommended_model` (`gemini-helium-medium` quando limpo, `gemini-helium-high` / `gemini-4-hydrogen-high` em falhas `L10N_*`). |
 | `av_plan_l10n` | `project_id` | `prepared_json_path`, `gametrans_dir`, `target_lang`, `binary_path`, `binary_blake3`, `ledger_path`, `out_dir`, `max_samples`, `register_in_ledger` | Seleciona checkpoints críticos anti-atalho (100% diacríticos PT-BR, expansões, UI fixa, gráficos e FMV), grava scaffolds `manifest.json` e registra `Pending` em `qa_ledger.redb`. |
 | `av_ocr_status` | — | `ocr_models_dir` | Verifica disponibilidade dinâmica de `onnxruntime.dll`, modelos PaddleOCR v4 ONNX, fallback CLI e `recommended_qa_model` (`gemini-helium-medium` / `flash`). |
 

@@ -124,7 +124,8 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                 "properties": {
                     "ledger_path": { "type": "string" },
                     "project_id": { "type": "string" },
-                    "binary_path": { "type": "string" }
+                    "binary_path": { "type": "string" },
+                    "verbose": { "type": "boolean" }
                 },
                 "required": ["project_id"]
             }
@@ -139,7 +140,8 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                     "manifest_path": { "type": "string" },
                     "diag_out_dir": { "type": "string" },
                     "profile": { "type": "string", "enum": ["full", "visual", "audio", "l10n"] },
-                    "exec_command": { "type": "array", "items": { "type": "string" } }
+                    "exec_command": { "type": "array", "items": { "type": "string" } },
+                    "verbose": { "type": "boolean" }
                 },
                 "required": ["manifest_path"]
             }
@@ -153,7 +155,8 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                     "ledger_path": { "type": "string" },
                     "manifests": { "type": "array", "items": { "type": "string" } },
                     "diag_out_dir": { "type": "string" },
-                    "profile": { "type": "string", "enum": ["full", "visual", "audio", "l10n"] }
+                    "profile": { "type": "string", "enum": ["full", "visual", "audio", "l10n"] },
+                    "verbose": { "type": "boolean" }
                 },
                 "required": ["manifests"]
             }
@@ -166,7 +169,8 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                 "properties": {
                     "manifest_path": { "type": "string" },
                     "diag_out_dir": { "type": "string" },
-                    "profile": { "type": "string", "enum": ["full", "visual", "audio", "l10n"] }
+                    "profile": { "type": "string", "enum": ["full", "visual", "audio", "l10n"] },
+                    "verbose": { "type": "boolean" }
                 },
                 "required": ["manifest_path"]
             }
@@ -181,7 +185,8 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                     "manifest_path": { "type": "string" },
                     "project_id": { "type": "string" },
                     "scene_id": { "type": "string" },
-                    "diag_out_dir": { "type": "string" }
+                    "diag_out_dir": { "type": "string" },
+                    "verbose": { "type": "boolean" }
                 },
                 "required": ["manifest_path"]
             }
@@ -216,12 +221,13 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
         }),
         json!({
             "name": "av_check_l10n",
-            "description": "Runs deterministic localization QA (7 L10N_* rules + optional dynamic PaddleOCR + 2x2 diagnostic PNGs + model-router recommended_model hint) on a manifest or direct .png/.rqabuf image.",
+            "description": "Runs deterministic localization QA (7 L10N_* rules + optional dynamic PaddleOCR + 2x2 diagnostic PNGs + model-router recommended_model hint) on a manifest, single .png/.rqabuf image, or batch image_paths.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "manifest_path": { "type": "string" },
                     "image_path": { "type": "string" },
+                    "image_paths": { "type": "array", "items": { "type": "string" } },
                     "target_lang": { "type": "string" },
                     "source_lang": { "type": "string" },
                     "prepared_json_path": { "type": "string" },
@@ -244,7 +250,8 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                     "allow_eastern_chars": { "type": "array", "items": { "type": "string" } },
                     "enable_paddle_ocr": { "type": "boolean" },
                     "ocr_models_dir": { "type": "string" },
-                    "diag_out_dir": { "type": "string" }
+                    "diag_out_dir": { "type": "string" },
+                    "verbose": { "type": "boolean" }
                 }
             }
         }),
@@ -549,9 +556,19 @@ fn dispatch_tool(
             Ok(serde_json::to_value(rep)?)
         }
         "av_check_l10n" => {
+            let image_paths: Vec<PathBuf> =
+                if args.get("image_paths").is_some_and(|v| !v.is_null()) {
+                    parse_required_string_array(args, "image_paths", false)?
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             let params = CheckL10nParams {
                 manifest_path: opt_str(args, "manifest_path").map(PathBuf::from),
                 image_path: opt_str(args, "image_path").map(PathBuf::from),
+                image_paths,
                 target_lang: opt_str(args, "target_lang").map(ToString::to_string),
                 source_lang: opt_str(args, "source_lang").map(ToString::to_string),
                 prepared_json_path: opt_str(args, "prepared_json_path").map(PathBuf::from),
@@ -632,6 +649,46 @@ fn dispatch_tool(
     }
 }
 
+fn compact_json_node(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, child) in map {
+                if child.is_null() {
+                    continue;
+                }
+                if (k == "findings" || k == "results")
+                    && let Some(arr) = child.as_array()
+                {
+                    let passed_count = arr
+                        .iter()
+                        .filter(|item| item.get("passed").and_then(Value::as_bool) == Some(true))
+                        .count();
+                    let failed: Vec<Value> = arr
+                        .iter()
+                        .filter(|item| item.get("passed").and_then(Value::as_bool) != Some(true))
+                        .map(compact_json_node)
+                        .collect();
+                    out.insert("passed_rules".to_string(), json!(passed_count));
+                    out.insert(k.clone(), Value::Array(failed));
+                    continue;
+                }
+                out.insert(k.clone(), compact_json_node(child));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(compact_json_node).collect()),
+        _ => v.clone(),
+    }
+}
+
+pub fn compact_tool_text_payload(val: &Value, verbose: bool) -> Value {
+    if verbose {
+        return val.clone();
+    }
+    compact_json_node(val)
+}
+
 fn handle_request(
     req: &Value,
     profile: AuditProfile,
@@ -701,19 +758,28 @@ fn handle_request(
                     }));
                 }
             };
+            let verbose = args.get("verbose").and_then(Value::as_bool).unwrap_or(false);
             match dispatch_tool(name, &args, profile, default_ledger) {
-                Ok(val) => Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{
-                            "type": "text",
-                            "text": serde_json::to_string_pretty(&val).unwrap_or_default()
-                        }],
-                        "structuredContent": val,
-                        "isError": false
-                    }
-                })),
+                Ok(val) => {
+                    let text_val = compact_tool_text_payload(&val, verbose);
+                    let text = if verbose {
+                        serde_json::to_string_pretty(&text_val).unwrap_or_default()
+                    } else {
+                        serde_json::to_string(&text_val).unwrap_or_default()
+                    };
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": text
+                            }],
+                            "structuredContent": val,
+                            "isError": false
+                        }
+                    }))
+                }
                 Err(err) => Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,

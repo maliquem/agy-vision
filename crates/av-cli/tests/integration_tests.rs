@@ -974,3 +974,134 @@ fn cli_plan_l10n_and_check_l10n_with_relative_paths() {
     ]);
     assert_eq!(hint_mixed.model_id, "gemini-4-neon-xhigh");
 }
+
+#[test]
+fn mcp_compact_summary_verbose_and_batch_image_paths() {
+    let dir = tempdir().unwrap();
+    let bin = dir.path().join("game_compact.exe");
+    std::fs::write(&bin, b"compact test binary").unwrap();
+    let m1 = make_clean_scene(dir.path(), "compact_proj", "scene_1", &bin, false);
+    let ledger_path = dir.path().join("compact_ledger.redb");
+
+    // 3 PNG images: 2 clean + 1 with dense CJK bitmaps triggering L10N_UNTRANSLATED_SOURCE
+    let mut clean1 = image::RgbaImage::from_pixel(160, 64, image::Rgba([20, 30, 70, 255]));
+    for x in (16..90).step_by(6) {
+        for dy in 0..8 {
+            clean1.put_pixel(x, 22 + dy, image::Rgba([245, 245, 245, 255]));
+        }
+    }
+    let clean1_p = dir.path().join("clean1.png");
+    let clean2_p = dir.path().join("clean2.png");
+    clean1.save_with_format(&clean1_p, image::ImageFormat::Png).unwrap();
+    clean1.save_with_format(&clean2_p, image::ImageFormat::Png).unwrap();
+
+    let mut cjk_fail = image::RgbaImage::from_pixel(160, 64, image::Rgba([20, 30, 70, 255]));
+    for gx in [20u32, 40u32] {
+        for i in 0..14 {
+            cjk_fail.put_pixel(gx + i, 21, image::Rgba([245, 245, 245, 255]));
+            cjk_fail.put_pixel(gx + i, 32, image::Rgba([245, 245, 245, 255]));
+            cjk_fail.put_pixel(gx + 1, 20 + i, image::Rgba([245, 245, 245, 255]));
+            cjk_fail.put_pixel(gx + 12, 20 + i, image::Rgba([245, 245, 245, 255]));
+        }
+        for x in 1..13 {
+            cjk_fail.put_pixel(gx + x, 24, image::Rgba([245, 245, 245, 255]));
+            cjk_fail.put_pixel(gx + x, 28, image::Rgba([245, 245, 245, 255]));
+        }
+        for y in 1..13 {
+            cjk_fail.put_pixel(gx + 5, 20 + y, image::Rgba([245, 245, 245, 255]));
+            cjk_fail.put_pixel(gx + 9, 20 + y, image::Rgba([245, 245, 245, 255]));
+        }
+    }
+    let cjk_fail_p = dir.path().join("cjk_fail.png");
+    cjk_fail.save_with_format(&cjk_fail_p, image::ImageFormat::Png).unwrap();
+
+    let requests = [
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "av_check_dump", "arguments": { "manifest_path": m1 } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "av_check_dump", "arguments": { "manifest_path": m1, "verbose": true } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "av_check_l10n",
+                "arguments": {
+                    "image_paths": [clean1_p, clean2_p, cjk_fail_p],
+                    "target_lang": "pt-BR",
+                    "roi": [8, 12, 144, 40],
+                    "enable_paddle_ocr": false,
+                    "diag_out_dir": dir.path().join("batch_diag")
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "av_check_l10n",
+                "arguments": {
+                    "image_paths": [clean1_p, ""]
+                }
+            }
+        }),
+    ];
+    let mut input = String::new();
+    for r in &requests {
+        input.push_str(&serde_json::to_string(r).unwrap());
+        input.push('\n');
+    }
+    let mut output = Vec::new();
+    serve_io(
+        Cursor::new(input.as_bytes()),
+        &mut output,
+        AuditProfile::Full,
+        &ledger_path,
+    )
+    .unwrap();
+    let resps: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 4);
+    assert_eq!(resps[3]["result"]["isError"], true);
+
+    // 1. Default compact mode: single-line JSON, passed findings collapsed to passed_rules, structuredContent intact
+    let compact_text = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!compact_text.contains('\n'), "compact text must be single-line");
+    let compact_val: Value = serde_json::from_str(compact_text).unwrap();
+    assert_eq!(compact_val["video"]["findings"].as_array().unwrap().len(), 0);
+    assert!(compact_val["video"]["passed_rules"].as_u64().unwrap() >= 5);
+    assert!(
+        resps[0]["result"]["structuredContent"]["video"]["findings"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 5
+    );
+
+    // 2. verbose: true keeps full pretty-printed findings in content[0].text
+    let verbose_text = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(verbose_text.contains('\n'));
+    assert!(verbose_text.len() > compact_text.len() * 2);
+    let verbose_val: Value = serde_json::from_str(verbose_text).unwrap();
+    assert!(verbose_val["video"]["findings"].as_array().unwrap().len() >= 5);
+
+    // 3. Batch av_check_l10n with image_paths
+    let batch_sc = &resps[2]["result"]["structuredContent"];
+    assert_eq!(batch_sc["passed"], false);
+    assert_eq!(batch_sc["total"], 3);
+    assert_eq!(batch_sc["failed_count"], 1);
+    assert_eq!(batch_sc["items"].as_array().unwrap().len(), 3);
+    let batch_text_val: Value =
+        serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_text_val["items"][0]["findings"].as_array().unwrap().len(), 0);
+    assert_eq!(batch_text_val["items"][0]["passed_rules"], 7);
+    assert_eq!(batch_text_val["items"][2]["passed"], false);
+    assert_eq!(
+        batch_text_val["items"][2]["findings"][0]["rule_id"],
+        "L10N_UNTRANSLATED_SOURCE"
+    );
+}

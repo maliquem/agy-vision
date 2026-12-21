@@ -223,6 +223,7 @@ pub fn check_dump(
 pub struct CheckL10nParams {
     pub manifest_path: Option<PathBuf>,
     pub image_path: Option<PathBuf>,
+    pub image_paths: Vec<PathBuf>,
     pub target_lang: Option<String>,
     pub source_lang: Option<String>,
     pub prepared_json_path: Option<PathBuf>,
@@ -384,6 +385,73 @@ pub fn plan_l10n(ledger: Option<&QaLedger>, params: &PlanL10nParams) -> Result<L
 }
 
 pub fn check_l10n_json(params: &CheckL10nParams) -> Result<(bool, serde_json::Value)> {
+    if !params.image_paths.is_empty() {
+        if params.manifest_path.is_some() || params.image_path.is_some() {
+            return Err(CliError::InvalidArgument(
+                "check_l10n cannot combine 'image_paths' with 'manifest_path' or 'image_path'"
+                    .into(),
+            ));
+        }
+        let multi = params.image_paths.len() > 1;
+        let mut items = Vec::with_capacity(params.image_paths.len());
+        let mut failed_count = 0usize;
+        let mut all_failed_rules = Vec::new();
+
+        for (idx, img_path) in params.image_paths.iter().enumerate() {
+            let mut single = params.clone();
+            single.image_path = Some(img_path.clone());
+            single.image_paths = Vec::new();
+            single.diag_out_dir = if let Some(ref dir) = params.diag_out_dir {
+                Some(if multi {
+                    dir.join(format!("item_{idx}"))
+                } else {
+                    dir.clone()
+                })
+            } else if multi {
+                Some(
+                    img_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(format!("item_{idx}")),
+                )
+            } else {
+                None
+            };
+            let rep = check_l10n(&single)?;
+            if !rep.passed {
+                failed_count += 1;
+                for f in &rep.findings {
+                    if !f.passed {
+                        all_failed_rules.push(f.rule_id.clone());
+                    }
+                }
+            }
+            let hint = recommend_model_for_l10n_report(&rep);
+            let mut item_val = serde_json::to_value(rep)?;
+            if let Some(obj) = item_val.as_object_mut() {
+                obj.insert(
+                    "image_path".into(),
+                    serde_json::Value::String(img_path.to_string_lossy().into_owned()),
+                );
+                obj.insert("recommended_model".into(), serde_json::to_value(hint)?);
+            }
+            items.push(item_val);
+        }
+
+        let all_passed = failed_count == 0;
+        let recommended_model = recommend_model_for_failed_rules(&all_failed_rules);
+        return Ok((
+            all_passed,
+            serde_json::json!({
+                "passed": all_passed,
+                "total": items.len(),
+                "failed_count": failed_count,
+                "items": items,
+                "recommended_model": recommended_model,
+            }),
+        ));
+    }
+
     let rep = check_l10n(params)?;
     let passed = rep.passed;
     let hint = recommend_model_for_l10n_report(&rep);

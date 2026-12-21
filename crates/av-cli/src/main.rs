@@ -318,6 +318,7 @@ fn run() -> Result<bool> {
             let params = CheckL10nParams {
                 manifest_path: a.manifest,
                 image_path: a.image,
+                image_paths: Vec::new(),
                 target_lang: a.target_lang,
                 source_lang: a.source_lang,
                 prepared_json_path: a.prepared_json,
