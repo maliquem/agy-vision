@@ -1,9 +1,10 @@
 use av_format::{
     DumpManifest, FLAG_SRGB, FLAG_TOP_LEFT_ORIGIN, FormatError, MmapRqaBuffer, RqaBufHeader,
-    RqaPixelFormat, RqaSemantic, hash_file_blake3, linear_to_srgb, resolve_binary_blake3,
-    srgb_to_linear, write_rqabuf_r8, write_rqabuf_r16f, write_rqabuf_r32f, write_rqabuf_rgba8,
-    write_rqabuf_rgba16f,
+    RqaPixelFormat, RqaSemantic, f16_bits_to_srgb_u8, f32_linear_to_srgb_u8, hash_file_blake3,
+    linear_to_srgb, resolve_binary_blake3, srgb_to_linear, write_rqabuf, write_rqabuf_r8,
+    write_rqabuf_r16f, write_rqabuf_r32f, write_rqabuf_rgba8, write_rqabuf_rgba16f,
 };
+use half::f16;
 use std::path::PathBuf;
 use std::process::Command;
 use tempfile::tempdir;
@@ -446,4 +447,116 @@ fn workspace_cargo_lock_has_zero_cc_crate() {
         !lock_text.contains("name = \"cc\""),
         "Cargo.lock must NEVER contain `name = \"cc\"` (zero C-build invariant violated)"
     );
+}
+
+#[test]
+fn lut_conversion_matches_powf_within_1_lsb_and_fast_row_paths() {
+    // 1. Exhaustive 65,536-entry f16 LUT accuracy vs IEC 61966-2-1 powf
+    for bits in 0u32..=65535 {
+        let v = f16::from_bits(bits as u16).to_f32();
+        let expected = if !v.is_finite() {
+            255
+        } else if v <= 0.0 {
+            0
+        } else if v >= 1.0 {
+            255
+        } else {
+            (linear_to_srgb(v).clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        let actual = f16_bits_to_srgb_u8(bits as u16);
+        assert!(
+            actual.abs_diff(expected) <= 1,
+            "f16 LUT mismatch at bits=0x{bits:04x} (v={v}): actual={actual} expected={expected}"
+        );
+    }
+
+    // 2. 4096-entry f32 LUT accuracy vs IEC 61966-2-1 powf
+    for i in 0..=20_000 {
+        let v = i as f32 / 20_000.0;
+        let expected = (linear_to_srgb(v).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let actual = f32_linear_to_srgb_u8(v);
+        assert!(
+            actual.abs_diff(expected) <= 1,
+            "f32 LUT mismatch at v={v}: actual={actual} expected={expected}"
+        );
+    }
+    assert_eq!(f32_linear_to_srgb_u8(f32::NAN), 255);
+    assert_eq!(f32_linear_to_srgb_u8(f32::INFINITY), 255);
+    assert_eq!(f32_linear_to_srgb_u8(f32::NEG_INFINITY), 255);
+    assert_eq!(f32_linear_to_srgb_u8(-0.25), 0);
+    assert_eq!(f32_linear_to_srgb_u8(1.5), 255);
+
+    // 3. Fast bulk conversions for Rgba8Unorm+sRGB, Bgra8Unorm+sRGB, and Rgba16f
+    let dir = tempdir().unwrap();
+
+    // Bgra8Unorm + sRGB + bottom-left flip + unaligned pitch
+    let bgra_path = dir.path().join("bgra.rqabuf");
+    let hdr_bgra = RqaBufHeader::new(
+        2,
+        2,
+        11, // unaligned > 2*4
+        RqaPixelFormat::Bgra8Unorm,
+        RqaSemantic::Final,
+        0,
+        1.0,
+        0.1,
+        1000.0,
+        FLAG_SRGB, // bottom-left origin
+    )
+    .unwrap();
+    let mut bgra_payload = vec![0u8; 22];
+    // Physical row 0 (bottom -> logical row 1): B=10, G=20, R=30, A=128
+    bgra_payload[0..4].copy_from_slice(&[10, 20, 30, 128]);
+    bgra_payload[4..8].copy_from_slice(&[40, 50, 60, 200]);
+    // Physical row 1 (top -> logical row 0): B=70, G=80, R=90, A=64
+    bgra_payload[11..15].copy_from_slice(&[70, 80, 90, 64]);
+    bgra_payload[15..19].copy_from_slice(&[100, 110, 120, 255]);
+    write_rqabuf(&bgra_path, &hdr_bgra, &bgra_payload).unwrap();
+
+    let bgra_buf = MmapRqaBuffer::open(&bgra_path).unwrap();
+    assert_eq!(
+        bgra_buf.to_rgba8_srgb_vec(),
+        vec![
+            90, 80, 70, 64, 120, 110, 100, 255, // logical row 0
+            30, 20, 10, 128, 60, 50, 40, 200, // logical row 1
+        ]
+    );
+    assert_eq!(
+        bgra_buf.to_rgb_opaque_rgba8_vec(),
+        vec![
+            90, 80, 70, 255, 120, 110, 100, 255,
+            30, 20, 10, 255, 60, 50, 40, 255,
+        ]
+    );
+
+    // Rgba16f bulk conversion matches read_rgba_srgb_u8
+    let f16_path = dir.path().join("f16.rqabuf");
+    let f16_pixels = vec![
+        [0.0, 0.25, 0.5, 0.5],
+        [f32::NAN, -0.5, 1.5, 1.0],
+        [0.002, 0.1, 0.9, 0.25],
+        [f32::INFINITY, f32::NEG_INFINITY, 0.75, 0.0],
+    ];
+    write_rqabuf_rgba16f(
+        &f16_path,
+        2,
+        2,
+        0,
+        RqaSemantic::Final,
+        0,
+        FLAG_TOP_LEFT_ORIGIN,
+        &f16_pixels,
+    )
+    .unwrap();
+    let f16_buf = MmapRqaBuffer::open(&f16_path).unwrap();
+    let bulk = f16_buf.to_rgba8_srgb_vec();
+    let bulk_opaque = f16_buf.to_rgb_opaque_rgba8_vec();
+    for y in 0..2 {
+        for x in 0..2 {
+            let idx = (y * 2 + x) * 4;
+            let px = f16_buf.read_rgba_srgb_u8(x as u32, y as u32);
+            assert_eq!(&bulk[idx..idx + 4], &px);
+            assert_eq!(&bulk_opaque[idx..idx + 4], &[px[0], px[1], px[2], 255]);
+        }
+    }
 }
