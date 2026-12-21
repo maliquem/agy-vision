@@ -57,6 +57,10 @@ pub struct PaddleDynamicStatus {
     pub det_model_path: Option<PathBuf>,
     pub rec_model_path: Option<PathBuf>,
     pub dict_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub japan_rec_model_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub japan_dict_path: Option<PathBuf>,
     pub cli_fallback_cmd: Option<String>,
     pub ready: bool,
     pub mode: String,
@@ -391,7 +395,9 @@ fn dir_has_any_ocr_asset(dir: &Path) -> bool {
     [
         "ch_PP-OCRv4_det_infer.onnx",
         "det.onnx",
+        "japan_rec.onnx",
         "japan_PP-OCRv4_rec_infer.onnx",
+        "japan_PP-OCRv3_rec_infer.onnx",
         "ch_PP-OCRv4_rec_infer.onnx",
         "rec.onnx",
         "japan_dict.txt",
@@ -493,6 +499,8 @@ pub fn probe_paddle_dynamic(models_dir_override: Option<&Path>) -> PaddleDynamic
     let mut det_model_path = None;
     let mut rec_model_path = None;
     let mut dict_path = None;
+    let mut japan_rec_model_path = None;
+    let mut japan_dict_path = None;
 
     if let Some(ref md) = models_dir {
         let ch_det = md.join("ch_PP-OCRv4_det_infer.onnx");
@@ -503,50 +511,69 @@ pub fn probe_paddle_dynamic(models_dir_override: Option<&Path>) -> PaddleDynamic
             det_model_path = Some(std_det);
         }
 
-        let jp_rec = md.join("japan_PP-OCRv4_rec_infer.onnx");
-        let ch_rec = md.join("ch_PP-OCRv4_rec_infer.onnx");
-        let std_rec = md.join("rec.onnx");
-        if jp_rec.is_file() {
-            rec_model_path = Some(jp_rec);
-        } else if ch_rec.is_file() {
-            rec_model_path = Some(ch_rec);
-        } else if std_rec.is_file() {
-            rec_model_path = Some(std_rec);
-        }
-
+        let jp_rec = [
+            "japan_rec.onnx",
+            "japan_PP-OCRv4_rec_infer.onnx",
+            "japan_PP-OCRv3_rec_infer.onnx",
+        ]
+        .iter()
+        .map(|n| md.join(n))
+        .find(|p| p.is_file());
         let jp_dict = md.join("japan_dict.txt");
+        let jp_dict_opt = jp_dict.is_file().then_some(jp_dict);
+
+        let ch_rec = [
+            "ch_PP-OCRv4_rec_infer.onnx",
+            "rec.onnx",
+        ]
+        .iter()
+        .map(|n| md.join(n))
+        .find(|p| p.is_file());
         let pp_dict = md.join("ppocr_keys_v1.txt");
-        let prefer_jp = rec_model_path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("japan_"));
-        if prefer_jp && jp_dict.is_file() {
-            dict_path = Some(jp_dict);
-        } else if pp_dict.is_file() {
-            dict_path = Some(pp_dict);
-        } else if jp_dict.is_file() {
-            dict_path = Some(jp_dict);
+        let pp_dict_opt = pp_dict.is_file().then_some(pp_dict);
+
+        // When Chinese rec + dict are present, keep them primary and attach Japanese rec + dict
+        // as dual recognition pair. If only Japanese assets exist, promote them to primary.
+        if let (Some(cr), Some(cd)) = (ch_rec.clone(), pp_dict_opt.clone()) {
+            rec_model_path = Some(cr);
+            dict_path = Some(cd);
+            japan_rec_model_path = jp_rec;
+            japan_dict_path = jp_dict_opt;
+        } else if let (Some(jr), Some(jd)) = (jp_rec.clone(), jp_dict_opt.clone()) {
+            rec_model_path = Some(jr.clone());
+            dict_path = Some(jd.clone());
+            japan_rec_model_path = Some(jr);
+            japan_dict_path = Some(jd);
+        } else {
+            rec_model_path = ch_rec.or(jp_rec.clone());
+            dict_path = pp_dict_opt.or(jp_dict_opt.clone());
+            japan_rec_model_path = jp_rec;
+            japan_dict_path = jp_dict_opt;
         }
     }
 
     let cli_fallback_cmd =
         non_empty_env("AGY_VISION_OCR_CMD").or_else(|| non_empty_env("GAMETRANS_STAGE1_OCR_CMD"));
 
+    let has_dual_jp = japan_rec_model_path.is_some()
+        && japan_dict_path.is_some()
+        && japan_rec_model_path != rec_model_path;
+
     let (ready, mode, detail) =
         if ort_dll_valid && rec_model_path.is_some() && dict_path.is_some() {
             let ver = ort_dll_version.as_deref().unwrap_or("unknown");
+            let dual_tag = if has_dual_jp { " (ZH+JP dual)" } else { "" };
             if det_model_path.is_some() {
                 (
                     true,
                     "onnx_full".to_string(),
-                    format!("Dynamic onnxruntime.dll v{ver} + PaddleOCR v4 det+rec ONNX models ready"),
+                    format!("Dynamic onnxruntime.dll v{ver} + PaddleOCR v4 det+rec{dual_tag} ONNX models ready"),
                 )
             } else {
                 (
                     true,
                     "onnx_stage0_plus_rec".to_string(),
-                    format!("Dynamic onnxruntime.dll v{ver} + Stage 0 detector + PaddleOCR v4 rec ONNX ready"),
+                    format!("Dynamic onnxruntime.dll v{ver} + Stage 0 detector + PaddleOCR v4 rec{dual_tag} ONNX ready"),
                 )
             }
         } else if let Some(ref cmd) = cli_fallback_cmd {
@@ -565,7 +592,7 @@ pub fn probe_paddle_dynamic(models_dir_override: Option<&Path>) -> PaddleDynamic
                 }
             }
             if rec_model_path.is_none() {
-                missing.push("japan_PP-OCRv4_rec_infer.onnx / ch_PP-OCRv4_rec_infer.onnx".to_string());
+                missing.push("japan_rec.onnx / ch_PP-OCRv4_rec_infer.onnx".to_string());
             }
             if dict_path.is_none() {
                 missing.push("japan_dict.txt / ppocr_keys_v1.txt".to_string());
@@ -584,6 +611,8 @@ pub fn probe_paddle_dynamic(models_dir_override: Option<&Path>) -> PaddleDynamic
         det_model_path,
         rec_model_path,
         dict_path,
+        japan_rec_model_path,
+        japan_dict_path,
         cli_fallback_cmd,
         ready,
         mode,
@@ -849,11 +878,110 @@ fn get_or_init_ort_env(dll_path: &Path) -> Result<Environment> {
     res.clone().map_err(L10nError::Ort)
 }
 
+fn is_japan_lang_hint(source_lang: Option<&str>) -> bool {
+    source_lang.is_some_and(|s| {
+        let l = s.trim().to_ascii_lowercase();
+        l == "ja" || l == "jp" || l.starts_with("ja-") || l.starts_with("ja_")
+    })
+}
+
+#[inline]
+fn is_eastern_punct_or_dash(ch: char) -> bool {
+    matches!(ch, 'ー' | '一' | '・' | '、' | '。')
+}
+
+fn eastern_script_count(text: &str) -> usize {
+    text.chars()
+        .filter(|&ch| is_eastern_char(ch) && !is_eastern_punct_or_dash(ch))
+        .count()
+}
+
+fn is_stray_eastern_punct_in_latin(text: &str) -> bool {
+    let mut east = 0usize;
+    let mut only_dash_punct = true;
+    let mut latin_alnum = 0usize;
+    for ch in text.chars() {
+        if is_eastern_char(ch) {
+            east += 1;
+            if !is_eastern_punct_or_dash(ch) {
+                only_dash_punct = false;
+            }
+        } else if ch.is_alphanumeric() {
+            latin_alnum += 1;
+        }
+    }
+    east >= 1 && only_dash_punct && latin_alnum >= 3 && east <= latin_alnum / 2
+}
+
+fn run_rec_session(
+    rec: &mut Session,
+    dict: &[String],
+    nchw: Vec<f32>,
+    th: usize,
+    tw: usize,
+) -> Result<(String, f32)> {
+    let input_tensor = Tensor::from_array((vec![1usize, 3, th, tw], nchw))
+        .map_err(|e| L10nError::Ort(e.to_string()))?;
+    let outputs = rec
+        .run(ort::inputs![input_tensor])
+        .map_err(|e| L10nError::Ort(e.to_string()))?;
+    if outputs.len() == 0 {
+        return Ok((String::new(), 0.0));
+    }
+    let (shape, data) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| L10nError::Ort(e.to_string()))?;
+    if shape.len() < 3 {
+        return Ok((String::new(), 0.0));
+    }
+    let timesteps = shape[shape.len() - 2].max(0) as usize;
+    let vocab = shape[shape.len() - 1].max(0) as usize;
+    Ok(ctc_greedy_decode(data, timesteps, vocab, dict))
+}
+
+/// Selects the stronger recognition result between the primary (CH/EN) and Japanese (JP/EN) models,
+/// preventing single em-dash->choonpu (`—` -> `ー`) hallucinations on clean Latin text while favoring
+/// genuine multi-character Kana/Kanji/Hanzi detections.
+pub fn select_dual_ocr_candidate(ch: (String, f32), jp: (String, f32)) -> (String, f32) {
+    let (ch_text, ch_conf) = ch;
+    let (jp_text, jp_conf) = jp;
+    let ch_empty = ch_text.trim().is_empty();
+    let jp_empty = jp_text.trim().is_empty();
+    if ch_empty {
+        return (jp_text, jp_conf);
+    }
+    if jp_empty {
+        return (ch_text, ch_conf);
+    }
+
+    let ch_east = ch_text.chars().filter(|&c| is_eastern_char(c)).count();
+    let ch_script = eastern_script_count(&ch_text);
+    let jp_script = eastern_script_count(&jp_text);
+    let jp_stray = is_stray_eastern_punct_in_latin(&jp_text);
+
+    if jp_stray && ch_east == 0 && ch_conf >= 0.70 {
+        return (ch_text, ch_conf);
+    }
+    if jp_script >= 2 && jp_conf >= 0.72 && (ch_script == 0 || jp_conf > ch_conf) {
+        return (jp_text, jp_conf);
+    }
+    if ch_script >= 2 && ch_conf >= 0.72 && (jp_script == 0 || ch_conf >= jp_conf) {
+        return (ch_text, ch_conf);
+    }
+    if !jp_stray && jp_conf > ch_conf + 0.03 {
+        (jp_text, jp_conf)
+    } else {
+        (ch_text, ch_conf)
+    }
+}
+
 pub struct PaddleDynamicEngine {
     pub status: PaddleDynamicStatus,
     det_session: Option<Session>,
     rec_session: Option<Session>,
     dict: Vec<String>,
+    japan_rec_session: Option<Session>,
+    japan_dict: Vec<String>,
 }
 
 impl PaddleDynamicEngine {
@@ -868,6 +996,8 @@ impl PaddleDynamicEngine {
                 det_session: None,
                 rec_session: None,
                 dict: Vec::new(),
+                japan_rec_session: None,
+                japan_dict: Vec::new(),
             });
         }
 
@@ -892,11 +1022,34 @@ impl PaddleDynamicEngine {
             .as_ref()
             .and_then(|p| Session::builder(&env).ok()?.commit_from_file(p).ok());
 
+        let (japan_rec_session, japan_dict) = if let (Some(jp_rec_path), Some(jp_dict_path)) =
+            (status.japan_rec_model_path.as_ref(), status.japan_dict_path.as_ref())
+            && jp_rec_path != rec_path
+        {
+            match (
+                std::fs::read_to_string(jp_dict_path),
+                Session::builder(&env).and_then(|mut b| b.commit_from_file(jp_rec_path)),
+            ) {
+                (Ok(raw), Ok(sess)) => {
+                    let jd = raw
+                        .lines()
+                        .map(|l| l.trim_end_matches(&['\r', '\n'][..]).to_string())
+                        .collect();
+                    (Some(sess), jd)
+                }
+                _ => (None, Vec::new()),
+            }
+        } else {
+            (None, Vec::new())
+        };
+
         Some(Self {
             status,
             det_session,
             rec_session: Some(rec_session),
             dict,
+            japan_rec_session,
+            japan_dict,
         })
     }
 
@@ -904,6 +1057,15 @@ impl PaddleDynamicEngine {
         &mut self,
         img: &RgbaImage,
         roi: Option<[u32; 4]>,
+    ) -> Result<Vec<OcrTextResult>> {
+        self.recognize_image_for_lang(img, roi, None)
+    }
+
+    pub fn recognize_image_for_lang(
+        &mut self,
+        img: &RgbaImage,
+        roi: Option<[u32; 4]>,
+        source_lang: Option<&str>,
     ) -> Result<Vec<OcrTextResult>> {
         if self.status.mode == "cli_fallback" {
             return self.recognize_via_cli(img, roi);
@@ -933,28 +1095,50 @@ impl PaddleDynamicEngine {
         let Some(ref mut rec) = self.rec_session else {
             return Ok(Vec::new());
         };
+        let prefer_jp = is_japan_lang_hint(source_lang) && self.japan_rec_session.is_some();
 
         let mut results = Vec::new();
         for b in boxes {
             let crop = image::imageops::crop_imm(img, b.x, b.y, b.width, b.height).to_image();
             let (nchw, th, tw) = prepare_rec_tensor_nchw(&crop, b.vertical);
-            let input_tensor = Tensor::from_array((vec![1usize, 3, th, tw], nchw))
-                .map_err(|e| L10nError::Ort(e.to_string()))?;
-            let outputs = rec
-                .run(ort::inputs![input_tensor])
-                .map_err(|e| L10nError::Ort(e.to_string()))?;
-            if outputs.len() == 0 {
-                continue;
-            }
-            let (shape, data) = outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| L10nError::Ort(e.to_string()))?;
-            if shape.len() < 3 {
-                continue;
-            }
-            let timesteps = shape[shape.len() - 2].max(0) as usize;
-            let vocab = shape[shape.len() - 1].max(0) as usize;
-            let (text, conf) = ctc_greedy_decode(data, timesteps, vocab, &self.dict);
+
+            let (text, conf) = if let Some(ref mut jp_rec) = self.japan_rec_session {
+                if prefer_jp {
+                    let jp_res = run_rec_session(jp_rec, &self.japan_dict, nchw.clone(), th, tw)?;
+                    let jp_script = eastern_script_count(&jp_res.0);
+                    let need_ch = jp_res.0.trim().is_empty()
+                        || jp_res.1 < 0.85
+                        || jp_script == 0
+                        || is_stray_eastern_punct_in_latin(&jp_res.0);
+                    if need_ch {
+                        let ch_res = run_rec_session(rec, &self.dict, nchw, th, tw)?;
+                        select_dual_ocr_candidate(ch_res, jp_res)
+                    } else {
+                        jp_res
+                    }
+                } else {
+                    let ch_res = run_rec_session(rec, &self.dict, nchw.clone(), th, tw)?;
+                    let ch_east = ch_res.0.chars().filter(|&c| is_eastern_char(c)).count();
+                    let ch_script = eastern_script_count(&ch_res.0);
+                    let ch_latin_alnum = ch_res
+                        .0
+                        .chars()
+                        .filter(|c| c.is_alphanumeric() && !is_eastern_char(*c))
+                        .count();
+                    let confident_latin = ch_east == 0 && ch_res.1 >= 0.90 && ch_latin_alnum >= 3;
+                    let confident_east = ch_script >= 2 && ch_res.1 >= 0.85;
+                    let need_jp = ch_res.0.trim().is_empty() || (!confident_latin && !confident_east);
+                    if need_jp {
+                        let jp_res = run_rec_session(jp_rec, &self.japan_dict, nchw, th, tw)?;
+                        select_dual_ocr_candidate(ch_res, jp_res)
+                    } else {
+                        ch_res
+                    }
+                }
+            } else {
+                run_rec_session(rec, &self.dict, nchw, th, tw)?
+            };
+
             if !text.trim().is_empty() {
                 results.push(OcrTextResult {
                     text,
@@ -1287,6 +1471,8 @@ mod tests {
                 det_model_path: None,
                 rec_model_path: None,
                 dict_path: None,
+                japan_rec_model_path: None,
+                japan_dict_path: None,
                 cli_fallback_cmd: Some(cmd),
                 ready: true,
                 mode: "cli_fallback".into(),
@@ -1295,6 +1481,8 @@ mod tests {
             det_session: None,
             rec_session: None,
             dict: Vec::new(),
+            japan_rec_session: None,
+            japan_dict: Vec::new(),
         };
         let img = RgbaImage::new(32, 16);
         let err = engine

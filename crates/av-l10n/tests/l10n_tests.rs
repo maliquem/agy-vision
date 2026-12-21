@@ -6,7 +6,7 @@ use av_format::{
 use av_l10n::{
     audit_manifest_l10n, build_l10n_sampling_plan, ctc_greedy_decode, extract_boxes_from_dbnet_map,
     find_untranslated_eastern_chars, load_fmv_cues, prefilter_text_regions,
-    prepare_rec_tensor_nchw, probe_paddle_dynamic,
+    prepare_rec_tensor_nchw, probe_paddle_dynamic, select_dual_ocr_candidate,
 };
 use image::{ImageFormat, Rgba, RgbaImage};
 use std::collections::BTreeMap;
@@ -1308,4 +1308,188 @@ fn rule1_cleartype_latin_pairs_pass_and_cjk_2d_bitmaps_trigger() {
         !find_rule(&lr_rep, "L10N_UNTRANSLATED_SOURCE").passed,
         "1px-connected left-right CJK radicals must still trigger Rule 1"
     );
+}
+
+/// Draws a hollow 16x24 Latin-like HD glyph ('e'/'o' shape with 2 vertical walls and 3 horizontal bars).
+fn draw_hd_latin_glyph(img: &mut RgbaImage, x0: u32, y0: u32, color: [u8; 4]) {
+    for y in y0..y0 + 24 {
+        for dx in [0, 1, 14, 15] {
+            img.put_pixel(x0 + dx, y, Rgba(color));
+        }
+    }
+    for x in x0..x0 + 16 {
+        for dy in [0, 1, 11, 12, 22, 23] {
+            img.put_pixel(x, y0 + dy, Rgba(color));
+        }
+    }
+}
+
+#[test]
+fn rule4_and_rule5_hd_clean_en_ptbr_avoid_false_positives_and_catch_real_defects() {
+    let dir = tempdir().unwrap();
+    let (w, h) = (720u32, 160u32);
+    let bg = [20u8, 28, 48, 255];
+    let fg = [245u8, 245, 245, 255];
+
+    // 1. Clean HD 2-line PT-BR box (24px tall lines, 14px normal word spaces > 10px PS1 default,
+    //    vertical 'I'/'l' stems 5x24, horizontal em-dash 38x7, and 8x8 solid period/bullet).
+    let mut clean_hd = make_box_bg(w, h, bg);
+    // Line 1 (y=20..44): vertical stem 'I' (5x24) + hollow Latin glyphs + 14px word spaces + em-dash (38x7) + 8x8 dot
+    // Plus 4px floating diacritics 3px above line 1 (y=13..17) separated by 65px sky to guard against phantom accent slivers
+    draw_rect(&mut clean_hd, 36, 13, 10, 4, fg);
+    draw_rect(&mut clean_hd, 111, 13, 10, 4, fg);
+    draw_rect(&mut clean_hd, 24, 20, 5, 24, fg);
+    draw_hd_latin_glyph(&mut clean_hd, 36, 20, fg);
+    draw_hd_latin_glyph(&mut clean_hd, 56, 20, fg);
+    // 14px normal HD word space (72..86)
+    draw_hd_latin_glyph(&mut clean_hd, 86, 20, fg);
+    draw_hd_latin_glyph(&mut clean_hd, 106, 20, fg);
+    // 14px space + horizontal em-dash (38x7, aspect 5.4, fill 1.0) + 14px space
+    draw_rect(&mut clean_hd, 136, 30, 38, 7, fg);
+    draw_hd_latin_glyph(&mut clean_hd, 188, 20, fg);
+    draw_hd_latin_glyph(&mut clean_hd, 208, 20, fg);
+    // 8x8 solid period/dot (< 55% of 24px band height)
+    draw_rect(&mut clean_hd, 228, 36, 8, 8, fg);
+
+    // Line 2 (y=76..100): cleanly separated by 32px blank valley, also with floating 4px diacritics above it
+    draw_rect(&mut clean_hd, 36, 69, 10, 4, fg);
+    draw_rect(&mut clean_hd, 111, 69, 10, 4, fg);
+    draw_rect(&mut clean_hd, 24, 76, 5, 24, fg);
+    draw_hd_latin_glyph(&mut clean_hd, 36, 76, fg);
+    draw_hd_latin_glyph(&mut clean_hd, 56, 76, fg);
+    draw_hd_latin_glyph(&mut clean_hd, 86, 76, fg);
+    draw_hd_latin_glyph(&mut clean_hd, 106, 76, fg);
+    draw_hd_latin_glyph(&mut clean_hd, 136, 76, fg);
+    draw_hd_latin_glyph(&mut clean_hd, 156, 76, fg);
+    save_png(&clean_hd, &dir.path().join("clean_hd.png"));
+
+    let l10n_hd = L10nSpec {
+        target_lang: Some("pt-BR".into()),
+        enable_paddle_ocr: false,
+        expected_boxes: vec![ExpectedTextBox {
+            expected_text: Some("Ação — coração!\nBênção pronta!".into()),
+            roi: Some([10, 10, 700, 140]),
+            border_inset_px: 2,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let clean_rep = audit_manifest_l10n(
+        &make_l10n_manifest(dir.path(), "clean_hd.png", l10n_hd.clone()),
+        dir.path(),
+        dir.path(),
+    )
+    .unwrap();
+    for rule in [
+        "L10N_UNTRANSLATED_SOURCE",
+        "L10N_EXPECTED_TEXT_MISMATCH",
+        "L10N_BOX_OVERFLOW_CLIP",
+        "L10N_MOJIBAKE_GARBLED_GLYPH",
+        "L10N_LINE_OVERLAP_EMPTY",
+    ] {
+        let f = find_rule(&clean_rep, rule);
+        assert!(f.passed, "HD clean PT-BR should pass {rule}, got: {}", f.message);
+    }
+
+    // 2. Real HD tofu block (18x22, aspect 0.82, >= 55% of 24px band) MUST fail Rule 4a
+    let mut hd_tofu = clean_hd.clone();
+    draw_rect(&mut hd_tofu, 250, 21, 18, 22, fg);
+    save_png(&hd_tofu, &dir.path().join("hd_tofu.png"));
+    let tofu_rep = audit_manifest_l10n(
+        &make_l10n_manifest(dir.path(), "hd_tofu.png", l10n_hd.clone()),
+        dir.path(),
+        dir.path(),
+    )
+    .unwrap();
+    let f4_tofu = find_rule(&tofu_rep, "L10N_MOJIBAKE_GARBLED_GLYPH");
+    assert!(!f4_tofu.passed && f4_tofu.message.contains("solid tofu block"), "got: {}", f4_tofu.message);
+
+    // 3. Real HD swallowed PT-BR diacritic hole (44px blank gap in 24px band) MUST fail Rule 4c
+    let mut hd_gap = make_box_bg(w, h, bg);
+    draw_hd_latin_glyph(&mut hd_gap, 24, 20, fg);
+    draw_hd_latin_glyph(&mut hd_gap, 44, 20, fg);
+    // 12px normal spaces + 44px swallowed diacritic hole
+    draw_hd_latin_glyph(&mut hd_gap, 72, 20, fg);
+    draw_hd_latin_glyph(&mut hd_gap, 100, 20, fg);
+    draw_hd_latin_glyph(&mut hd_gap, 160, 20, fg);
+    draw_hd_latin_glyph(&mut hd_gap, 24, 76, fg);
+    draw_hd_latin_glyph(&mut hd_gap, 44, 76, fg);
+    save_png(&hd_gap, &dir.path().join("hd_gap.png"));
+    let gap_rep = audit_manifest_l10n(
+        &make_l10n_manifest(dir.path(), "hd_gap.png", l10n_hd.clone()),
+        dir.path(),
+        dir.path(),
+    )
+    .unwrap();
+    let f4_gap = find_rule(&gap_rep, "L10N_MOJIBAKE_GARBLED_GLYPH");
+    assert!(!f4_gap.passed && f4_gap.message.contains("swallowed-glyph gap"), "got: {}", f4_gap.message);
+
+    // 4. Real HD vertical line overlap: 2 body runs merged into one band with 2px colliding bridge
+    let mut hd_ov = make_box_bg(w, h, bg);
+    for gx in [24u32, 48, 72, 96, 120, 144, 168] {
+        // Line 1 body y=20..36, Line 2 body y=38..54, colliding ascenders/descenders on y=36..38
+        draw_rect(&mut hd_ov, gx, 20, 12, 15, fg);
+        draw_rect(&mut hd_ov, gx + 4, 35, 4, 3, fg);
+        draw_rect(&mut hd_ov, gx, 38, 12, 15, fg);
+    }
+    save_png(&hd_ov, &dir.path().join("hd_ov.png"));
+    let ov_rep = audit_manifest_l10n(
+        &make_l10n_manifest(dir.path(), "hd_ov.png", l10n_hd),
+        dir.path(),
+        dir.path(),
+    )
+    .unwrap();
+    let f5_ov = find_rule(&ov_rep, "L10N_LINE_OVERLAP_EMPTY");
+    assert!(!f5_ov.passed, "merged colliding HD lines must fail Rule 5: {}", f5_ov.message);
+}
+
+#[test]
+fn dual_jp_zh_ocr_selection_and_probe_detects_both_models() {
+    // Pure Hiragana: JP high-conf wins over empty/garbled CH
+    let (t, c) = select_dual_ocr_candidate(("71x".into(), 0.55), ("ありがとうまたあした".into(), 0.96));
+    assert_eq!(t, "ありがとうまたあした");
+    assert!(c > 0.90);
+
+    // Pure Katakana: JP high-conf wins over CH Latin noise
+    let (t, _) = select_dual_ocr_candidate(("7X17-9".into(), 0.62), ("テストデータ".into(), 0.95));
+    assert_eq!(t, "テストデータ");
+
+    // Traditional/Simplified Chinese: CH high-conf wins over lower-conf JP
+    let (t, _) = select_dual_ocr_candidate(
+        ("天地劫・神魔至尊傳".into(), 0.95),
+        ("天地劫・神魔".into(), 0.78),
+    );
+    assert_eq!(t, "天地劫・神魔至尊傳");
+
+    // Clean English with em-dash (single & multiple dashes) and short PT-BR with diacritics:
+    // stray JP 'ー' hallucinations must NOT beat clean CH Latin
+    let (t, _) = select_dual_ocr_candidate(
+        ("I'll hold the gate - stand back!".into(), 0.92),
+        ("I'll hold the gate ー stand back!".into(), 0.94),
+    );
+    assert_eq!(t, "I'll hold the gate - stand back!");
+    assert!(find_untranslated_eastern_chars(&t, &[]).is_empty());
+
+    let (t2, _) = select_dual_ocr_candidate(
+        ("Wait - stop - now!".into(), 0.93),
+        ("Wait ー stop ー now!".into(), 0.91),
+    );
+    assert_eq!(t2, "Wait - stop - now!");
+
+    let (t3, _) = select_dual_ocr_candidate(("Ação -".into(), 0.90), ("Ação ー".into(), 0.92));
+    assert_eq!(t3, "Ação -");
+
+    // Probe detects both primary ZH and secondary JP assets in the same directory
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("det.onnx"), b"det").unwrap();
+    std::fs::write(dir.path().join("rec.onnx"), b"ch-rec").unwrap();
+    std::fs::write(dir.path().join("ppocr_keys_v1.txt"), "a\nb\n").unwrap();
+    std::fs::write(dir.path().join("japan_rec.onnx"), b"jp-rec").unwrap();
+    std::fs::write(dir.path().join("japan_dict.txt"), "あ\nい\n").unwrap();
+    let st = probe_paddle_dynamic(Some(dir.path()));
+    assert!(st.rec_model_path.as_deref().is_some_and(|p| p.ends_with("rec.onnx")));
+    assert!(st.dict_path.as_deref().is_some_and(|p| p.ends_with("ppocr_keys_v1.txt")));
+    assert!(st.japan_rec_model_path.as_deref().is_some_and(|p| p.ends_with("japan_rec.onnx")));
+    assert!(st.japan_dict_path.as_deref().is_some_and(|p| p.ends_with("japan_dict.txt")));
 }

@@ -1148,13 +1148,79 @@ fn setup_ocr_offline_from_dir_and_mcp_validation() {
             "ppocr_keys_v1.txt".to_string()
         ]
     );
-    assert_eq!(rep.files_status.len(), 4);
+    assert_eq!(rep.files_status.len(), 6);
     for name in ["det.onnx", "rec.onnx", "ppocr_keys_v1.txt"] {
         let fs = rep.files_status.iter().find(|f| f.name == name).unwrap();
         assert!(fs.present, "{name} should be present");
         assert!(fs.valid, "{name} should be valid: {}", fs.detail);
         assert!(fs.size_bytes > 0);
     }
+    for name in ["japan_rec.onnx", "japan_dict.txt"] {
+        let fs = rep.files_status.iter().find(|f| f.name == name).unwrap();
+        assert!(!fs.present, "{name} should not be present in ZH-only source");
+    }
+
+    // Dual ZH+JP staging from_dir stages japan_rec.onnx + japan_dict.txt alongside primary models
+    let dual_src = dir.path().join("dual_source");
+    let dual_target = dir.path().join("dual_target");
+    std::fs::create_dir_all(&dual_src).unwrap();
+    std::fs::write(dual_src.join("ch_PP-OCRv4_det_infer.onnx"), b"\x08\x07det").unwrap();
+    std::fs::write(dual_src.join("ch_PP-OCRv4_rec_infer.onnx"), b"\x08\x07ch-rec").unwrap();
+    let ch_dict: String = (0..20).map(|i| format!("ch_{i}\n")).collect();
+    std::fs::write(dual_src.join("ppocr_keys_v1.txt"), ch_dict).unwrap();
+    std::fs::write(dual_src.join("japan_PP-OCRv3_rec_infer.onnx"), b"\x08\x07jp-rec").unwrap();
+    let jp_dict: String = (0..20).map(|i| format!("jp_{i}\n")).collect();
+    std::fs::write(dual_src.join("japan_dict.txt"), jp_dict).unwrap();
+
+    let dual_rep = av_cli::ocr_setup::setup_ocr(&av_cli::ocr_setup::SetupOcrParams {
+        ocr_models_dir: Some(dual_target.clone()),
+        from_dir: Some(dual_src),
+        download: false,
+        force: false,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(dual_target.join("japan_rec.onnx").is_file());
+    assert!(dual_target.join("japan_dict.txt").is_file());
+    assert!(dual_rep.status.japan_rec_model_path.is_some());
+    assert!(dual_rep.status.japan_dict_path.is_some());
+    assert!(
+        dual_rep
+            .files_status
+            .iter()
+            .find(|f| f.name == "japan_rec.onnx")
+            .unwrap()
+            .valid
+    );
+    assert!(
+        dual_rep
+            .files_status
+            .iter()
+            .find(|f| f.name == "japan_dict.txt")
+            .unwrap()
+            .valid
+    );
+
+    // JP-only from_dir must stage ONLY japan_rec.onnx + japan_dict.txt without duplicating into rec.onnx
+    let jp_only_src = dir.path().join("jp_only_src");
+    let jp_only_target = dir.path().join("jp_only_target");
+    std::fs::create_dir_all(&jp_only_src).unwrap();
+    std::fs::write(jp_only_src.join("japan_PP-OCRv3_rec_infer.onnx"), b"\x08\x07jp-only").unwrap();
+    let jp_only_dict: String = (0..20).map(|i| format!("jpo_{i}\n")).collect();
+    std::fs::write(jp_only_src.join("japan_dict.txt"), jp_only_dict).unwrap();
+    let jp_only_rep = av_cli::ocr_setup::setup_ocr(&av_cli::ocr_setup::SetupOcrParams {
+        ocr_models_dir: Some(jp_only_target.clone()),
+        from_dir: Some(jp_only_src),
+        download: false,
+        force: false,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!jp_only_target.join("rec.onnx").exists());
+    assert!(!jp_only_target.join("ppocr_keys_v1.txt").exists());
+    assert!(jp_only_target.join("japan_rec.onnx").is_file());
+    assert!(jp_only_target.join("japan_dict.txt").is_file());
+    assert_eq!(jp_only_rep.status.rec_model_path, jp_only_rep.status.japan_rec_model_path);
     let dll_fs = rep
         .files_status
         .iter()
@@ -1371,20 +1437,45 @@ fn capture_html_mock_and_real_browser_variants_blank_and_l10n() {
     assert!(uri.contains("Tiandi%20Jie%20Project/monitor%20page.html?tab=overview"));
     assert!(!uri.contains("\\\\?\\"));
 
-    // Prepare rich dark & light PNGs (glyph-like strokes, not solid tofu blocks) + solid-black PNG
+    // Prepare rich dark & light PNGs rendering crisp 2x bitmap "STATUS OK" (passes both geometric & live OCR checks) + solid-black PNG
     let mut rich_dark = image::RgbaImage::from_pixel(160, 80, image::Rgba([15, 23, 42, 255]));
     let mut rich_light = image::RgbaImage::from_pixel(160, 80, image::Rgba([244, 246, 248, 255]));
-    for x in (16..100).step_by(6) {
-        for dy in 0..8 {
-            rich_dark.put_pixel(x, 20 + dy, image::Rgba([226, 232, 240, 255]));
-            rich_light.put_pixel(x, 20 + dy, image::Rgba([17, 24, 39, 255]));
+    let glyphs_5x7: [&[&str; 7]; 9] = [
+        // S
+        &["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+        // T
+        &["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+        // A
+        &["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+        // T
+        &["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+        // U
+        &["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+        // S
+        &["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+        // space
+        &["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+        // O
+        &["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+        // K
+        &["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+    ];
+    for (gi, g) in glyphs_5x7.iter().enumerate() {
+        let gx = 14u32 + (gi as u32) * 12;
+        for (ry, row) in g.iter().enumerate() {
+            for (rx, ch) in row.bytes().enumerate() {
+                if ch == b'1' {
+                    for sy in 0..2u32 {
+                        for sx in 0..2u32 {
+                            let px = gx + (rx as u32) * 2 + sx;
+                            let py = 22 + (ry as u32) * 2 + sy;
+                            rich_dark.put_pixel(px, py, image::Rgba([226, 232, 240, 255]));
+                            rich_light.put_pixel(px, py, image::Rgba([17, 24, 39, 255]));
+                        }
+                    }
+                }
+            }
         }
-        for dx in 1..=2 {
-            rich_dark.put_pixel(x + dx, 20, image::Rgba([226, 232, 240, 255]));
-            rich_light.put_pixel(x + dx, 20, image::Rgba([17, 24, 39, 255]));
-        }
-        rich_dark.put_pixel(x + 2, 24, image::Rgba([226, 232, 240, 255]));
-        rich_light.put_pixel(x + 2, 24, image::Rgba([17, 24, 39, 255]));
     }
     let solid_black = image::RgbaImage::from_pixel(160, 80, image::Rgba([0, 0, 0, 255]));
 

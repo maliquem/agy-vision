@@ -22,6 +22,10 @@ const DEFAULT_PPOCR_REC_URL: &str =
     "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx";
 const DEFAULT_PPOCR_DICT_URL: &str =
     "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/ppocr_keys_v1.txt";
+const DEFAULT_PPOCR_JAPAN_REC_URL: &str =
+    "https://huggingface.co/breezedeus/cnocr-ppocr-japan_PP-OCRv3/resolve/main/japan_PP-OCRv3_rec_infer.onnx";
+const DEFAULT_PPOCR_JAPAN_DICT_URL: &str =
+    "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/ppocr/utils/dict/japan_dict.txt";
 #[cfg(all(windows, target_arch = "x86_64"))]
 const DEFAULT_ORT_WIN_X64_ZIP_URL: &str =
     "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip";
@@ -45,6 +49,10 @@ pub struct SetupOcrParams {
     pub rec_url: Option<String>,
     #[serde(default)]
     pub dict_url: Option<String>,
+    #[serde(default)]
+    pub japan_rec_url: Option<String>,
+    #[serde(default)]
+    pub japan_dict_url: Option<String>,
     #[serde(default)]
     pub ort_url: Option<String>,
 }
@@ -244,8 +252,8 @@ fn validate_canonical_file(target_dir: &Path, name: &str) -> OcrFileStatus {
     let path = target_dir.join(name);
     let present = path.is_file();
     let (valid, size_bytes, detail) = match name {
-        "det.onnx" | "rec.onnx" => validate_onnx_file(&path),
-        "ppocr_keys_v1.txt" => validate_dict_file(&path),
+        "det.onnx" | "rec.onnx" | "japan_rec.onnx" => validate_onnx_file(&path),
+        "ppocr_keys_v1.txt" | "japan_dict.txt" => validate_dict_file(&path),
         "onnxruntime.dll" => validate_dll_file(&path),
         _ => (false, 0, "unknown asset".into()),
     };
@@ -297,27 +305,47 @@ fn find_matching_source<'a>(
             }),
         "rec.onnx" => find_exact("rec.onnx")
             .or_else(|| find_exact("ch_PP-OCRv4_rec_infer.onnx"))
+            .or_else(|| {
+                files
+                    .iter()
+                    .find(|(n, _)| {
+                        let l = n.to_ascii_lowercase();
+                        l.ends_with(".onnx") && l.contains("rec") && !l.contains("japan")
+                    })
+                    .map(|(_, p)| p.as_path())
+            }),
+        "ppocr_keys_v1.txt" => find_exact("ppocr_keys_v1.txt").or_else(|| {
+            files
+                .iter()
+                .find(|(n, _)| {
+                    let l = n.to_ascii_lowercase();
+                    l.ends_with(".txt")
+                        && (l.contains("keys") || l.contains("dict"))
+                        && !l.contains("japan")
+                })
+                .map(|(_, p)| p.as_path())
+        }),
+        "japan_rec.onnx" => find_exact("japan_rec.onnx")
             .or_else(|| find_exact("japan_PP-OCRv4_rec_infer.onnx"))
+            .or_else(|| find_exact("japan_PP-OCRv3_rec_infer.onnx"))
             .or_else(|| {
                 files
                     .iter()
                     .find(|(n, _)| {
                         let l = n.to_ascii_lowercase();
-                        l.ends_with(".onnx") && l.contains("rec")
+                        l.ends_with(".onnx") && l.contains("japan") && l.contains("rec")
                     })
                     .map(|(_, p)| p.as_path())
             }),
-        "ppocr_keys_v1.txt" => find_exact("ppocr_keys_v1.txt")
-            .or_else(|| find_exact("japan_dict.txt"))
-            .or_else(|| {
-                files
-                    .iter()
-                    .find(|(n, _)| {
-                        let l = n.to_ascii_lowercase();
-                        l.ends_with(".txt") && (l.contains("keys") || l.contains("dict"))
-                    })
-                    .map(|(_, p)| p.as_path())
-            }),
+        "japan_dict.txt" => find_exact("japan_dict.txt").or_else(|| {
+            files
+                .iter()
+                .find(|(n, _)| {
+                    let l = n.to_ascii_lowercase();
+                    l.ends_with(".txt") && l.contains("japan") && (l.contains("dict") || l.contains("keys"))
+                })
+                .map(|(_, p)| p.as_path())
+        }),
         "onnxruntime.dll" => find_exact("onnxruntime.dll"),
         _ => None,
     }
@@ -339,7 +367,14 @@ fn stage_from_dir(from_dir: &Path, target_dir: &Path, force: bool) -> Result<Vec
     }
     let files = list_sorted_files(from_dir)?;
     let mut staged = Vec::new();
-    for canonical in ["det.onnx", "rec.onnx", "ppocr_keys_v1.txt", "onnxruntime.dll"] {
+    for canonical in [
+        "det.onnx",
+        "rec.onnx",
+        "ppocr_keys_v1.txt",
+        "japan_rec.onnx",
+        "japan_dict.txt",
+        "onnxruntime.dll",
+    ] {
         let Some(src) = find_matching_source(&files, canonical) else {
             continue;
         };
@@ -440,8 +475,8 @@ fn download_with_curl(url: &str, target_dir: &Path, canonical_name: &str) -> Res
     run_curl_download(&trimmed_url, &tmp_path, canonical_name, "120")?;
 
     let (valid, _, reason) = match canonical_name {
-        "det.onnx" | "rec.onnx" => validate_onnx_file(&tmp_path),
-        "ppocr_keys_v1.txt" => validate_dict_file(&tmp_path),
+        "det.onnx" | "rec.onnx" | "japan_rec.onnx" => validate_onnx_file(&tmp_path),
+        "ppocr_keys_v1.txt" | "japan_dict.txt" => validate_dict_file(&tmp_path),
         _ => (false, 0, "unsupported download target".into()),
     };
     if !valid {
@@ -636,6 +671,16 @@ pub fn setup_ocr(params: &SetupOcrParams) -> Result<SetupOcrReport> {
             "AGY_VISION_PPOCR_DICT_URL",
             DEFAULT_PPOCR_DICT_URL,
         );
+        let japan_rec_url = resolve_download_url(
+            params.japan_rec_url.as_deref(),
+            "AGY_VISION_PPOCR_JAPAN_REC_URL",
+            DEFAULT_PPOCR_JAPAN_REC_URL,
+        );
+        let japan_dict_url = resolve_download_url(
+            params.japan_dict_url.as_deref(),
+            "AGY_VISION_PPOCR_JAPAN_DICT_URL",
+            DEFAULT_PPOCR_JAPAN_DICT_URL,
+        );
 
         let ort_url = resolve_ort_download_url(params.ort_url.as_deref());
 
@@ -643,6 +688,8 @@ pub fn setup_ocr(params: &SetupOcrParams) -> Result<SetupOcrReport> {
             ("det.onnx", det_url.as_str()),
             ("rec.onnx", rec_url.as_str()),
             ("ppocr_keys_v1.txt", dict_url.as_str()),
+            ("japan_rec.onnx", japan_rec_url.as_str()),
+            ("japan_dict.txt", japan_dict_url.as_str()),
         ];
         for (name, url) in &targets {
             let current = validate_canonical_file(&target_dir, name);
@@ -677,6 +724,8 @@ pub fn setup_ocr(params: &SetupOcrParams) -> Result<SetupOcrReport> {
         "det.onnx",
         "rec.onnx",
         "ppocr_keys_v1.txt",
+        "japan_rec.onnx",
+        "japan_dict.txt",
         "onnxruntime.dll",
     ]
     .iter()
@@ -690,11 +739,20 @@ pub fn setup_ocr(params: &SetupOcrParams) -> Result<SetupOcrReport> {
             .find(|f| f.name == name)
             .is_some_and(|f| f.valid)
     };
-    let det_ok = files_status
-        .iter()
-        .find(|f| f.name == "det.onnx")
-        .is_none_or(|f| !f.present || f.valid);
-    let ready = status.ready && is_valid("rec.onnx") && is_valid("ppocr_keys_v1.txt") && det_ok;
+    let optional_ok = |name: &str| {
+        files_status
+            .iter()
+            .find(|f| f.name == name)
+            .is_none_or(|f| !f.present || f.valid)
+    };
+    let det_ok = optional_ok("det.onnx");
+    let ch_pair_valid = is_valid("rec.onnx") && is_valid("ppocr_keys_v1.txt");
+    let jp_pair_valid = is_valid("japan_rec.onnx") && is_valid("japan_dict.txt");
+    let present_pairs_ok = optional_ok("rec.onnx")
+        && optional_ok("ppocr_keys_v1.txt")
+        && optional_ok("japan_rec.onnx")
+        && optional_ok("japan_dict.txt");
+    let ready = status.ready && (ch_pair_valid || jp_pair_valid) && det_ok && present_pairs_ok;
     let instructions = build_instructions(&target_dir, &files_status, &status, ready);
 
     Ok(SetupOcrReport {

@@ -628,8 +628,8 @@ fn is_dense_cjk_2d_topology(
     const SAMPLE_FRACS: [f32; 5] = [0.18, 0.34, 0.50, 0.66, 0.82];
     let mut horiz_transitions = 0u32;
     let mut vert_transitions = 0u32;
-    let mut horiz_multi_stroke_rows = 0u32;
-    let mut vert_multi_stroke_cols = 0u32;
+    let mut horiz_three_stroke_rows = 0u32;
+    let mut vert_three_stroke_cols = 0u32;
 
     for frac in SAMPLE_FRACS {
         let y = bbox.y + ((bbox.height as f32 * frac) as u32).min(bbox.height.saturating_sub(1));
@@ -646,8 +646,9 @@ fn is_dense_cjk_2d_topology(
             row_trans += 1;
         }
         horiz_transitions += row_trans;
-        if row_trans >= 4 {
-            horiz_multi_stroke_rows += 1;
+        // >= 6 transitions = >= 3 distinct foreground strokes on this scanline (hollow Latin letters peak at 4)
+        if row_trans >= 6 {
+            horiz_three_stroke_rows += 1;
         }
 
         let x = bbox.x + ((bbox.width as f32 * frac) as u32).min(bbox.width.saturating_sub(1));
@@ -664,16 +665,62 @@ fn is_dense_cjk_2d_topology(
             col_trans += 1;
         }
         vert_transitions += col_trans;
-        if col_trans >= 4 {
-            vert_multi_stroke_cols += 1;
+        if col_trans >= 6 {
+            vert_three_stroke_cols += 1;
         }
     }
 
-    horiz_multi_stroke_rows >= 2
-        && vert_multi_stroke_cols >= 2
-        && horiz_transitions >= 16
-        && vert_transitions >= 16
-        && (horiz_transitions + vert_transitions) >= 34
+    horiz_three_stroke_rows >= 2
+        && vert_three_stroke_cols >= 2
+        && horiz_transitions >= 18
+        && vert_transitions >= 18
+        && (horiz_transitions + vert_transitions) >= 38
+}
+
+fn median_f32(vals: &mut [f32]) -> Option<f32> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        Some(vals[mid])
+    } else {
+        Some((vals[mid - 1] + vals[mid]) * 0.5)
+    }
+}
+
+fn median_band_height(bands: &[(u32, u32)], top_k: Option<usize>) -> Option<f32> {
+    if bands.is_empty() {
+        return None;
+    }
+    let mut heights: Vec<f32> = bands.iter().map(|&(y0, y1)| (y1 - y0 + 1) as f32).collect();
+    if let Some(k) = top_k
+        && k > 0
+        && heights.len() > k
+    {
+        heights.sort_by(|a, b| b.total_cmp(a));
+        heights.truncate(k);
+    }
+    median_f32(&mut heights)
+}
+
+/// Drops floating HD diacritic/descender sliver bands (e.g. 4px accent row above a 24px text band).
+fn filter_text_line_bands(bands: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let max_h = bands
+        .iter()
+        .map(|&(y0, y1)| y1 - y0 + 1)
+        .max()
+        .unwrap_or(0);
+    if max_h < 12 {
+        return bands.to_vec();
+    }
+    let min_h = ((max_h as f32) * 0.55).floor() as u32;
+    bands
+        .iter()
+        .copied()
+        .filter(|&(y0, y1)| y1 - y0 + 1 >= min_h)
+        .collect()
 }
 
 fn is_western_lang(target_lang: Option<&str>) -> bool {
@@ -1109,8 +1156,9 @@ fn run_l10n_audit_core(
     // Run OCR per box if enabled and ready
     let mut box_ocr: Vec<Vec<OcrTextResult>> = vec![Vec::new(); boxes.len()];
     if let Some(ref mut engine) = ocr_engine {
+        let src_lang = l10n.source_lang.as_deref();
         for (i, b) in boxes.iter().enumerate() {
-            if let Ok(res) = engine.recognize_image(&cur_img, Some(b.roi)) {
+            if let Ok(res) = engine.recognize_image_for_lang(&cur_img, Some(b.roi), src_lang) {
                 box_ocr[i] = res;
             }
         }
@@ -1355,7 +1403,7 @@ fn run_l10n_audit_core(
             }
 
             let mask = &masks[i];
-            let bands = detect_line_bands(mask);
+            let bands = filter_text_line_bands(&detect_line_bands(mask));
             let mut observed_total_span = 0u32;
             for &(y0, y1) in &bands {
                 let mut min_x = u32::MAX;
@@ -1374,6 +1422,10 @@ fn run_l10n_audit_core(
                 }
             }
 
+            let fallback_char_w = median_band_height(&bands, Some(expected_lines.len()))
+                .map(|bh| ((bh / scale_factor) * 0.45).clamp(7.0, 36.0))
+                .unwrap_or(7.0);
+            let fallback_ws_w = fallback_char_w * 0.5;
             let expected_total_px: f32 = expected_lines
                 .iter()
                 .map(|line| match &font_metrics {
@@ -1381,7 +1433,7 @@ fn run_l10n_audit_core(
                     None => {
                         let non_ws = line.chars().filter(|c| !c.is_whitespace()).count() as f32;
                         let ws = line.chars().filter(|c| c.is_whitespace()).count() as f32;
-                        non_ws * 7.0 + ws * 3.5
+                        non_ws * fallback_char_w + ws * fallback_ws_w
                     }
                 })
                 .sum();
@@ -1593,11 +1645,18 @@ fn run_l10n_audit_core(
 
         for (i, b) in boxes.iter().enumerate() {
             let mask = &masks[i];
-            let bands = detect_line_bands(mask);
+            let bands = filter_text_line_bands(&detect_line_bands(mask));
 
-            // (a) Solid tofu blocks (w >= 5, h >= 7, fill >= 0.88)
+            // (a) Solid tofu blocks (w >= 5, h >= 7, max_dim <= 64, aspect 0.45..=1.35, fill >= 0.88)
+            let min_tofu_h = median_band_height(&bands, None)
+                .map(|bh| ((bh * 0.55).floor() as u32).max(7))
+                .unwrap_or(7);
             for (bbox, count) in find_fg_components(mask, 5, 7) {
-                if bbox.width <= 40 && bbox.height <= 40 {
+                if bbox.width <= 64 && bbox.height <= 64 && bbox.height >= min_tofu_h {
+                    let aspect = bbox.width as f64 / bbox.height as f64;
+                    if !(0.45..=1.35).contains(&aspect) {
+                        continue;
+                    }
                     let fill = count as f64 / (bbox.width as f64 * bbox.height as f64);
                     if fill >= 0.88 {
                         mark_bbox_in_error_map(&mut error_map, w, h, bbox, 1.0);
@@ -1681,11 +1740,10 @@ fn run_l10n_audit_core(
                 && has_pt_br_diacritic(exp)
                 && !exp.contains("  ")
             {
-                let space_px = font_metrics
-                    .as_ref()
-                    .map_or(4.0, FontMetricsCompat::effective_space_px)
-                    * scale_factor;
-                let gap_thresh = (space_px * 2.6).max(10.0 * scale_factor).round() as u32;
+                let metrics_gap_thresh = font_metrics.as_ref().map(|fm| {
+                    let space_px = fm.effective_space_px() * scale_factor;
+                    (space_px * 2.6).max(10.0 * scale_factor).round() as u32
+                });
 
                 for &(by0, by1) in &bands {
                     let mut col_fg = vec![false; mask.rw as usize];
@@ -1701,31 +1759,60 @@ fn run_l10n_audit_core(
                     let first_fg = col_fg.iter().position(|&v| v);
                     let last_fg = col_fg.iter().rposition(|&v| v);
                     if let (Some(c0), Some(c1)) = (first_fg, last_fg) {
+                        let mut gaps: Vec<(usize, u32)> = Vec::new();
                         let mut run_start: Option<usize> = None;
                         for (c, &is_fg) in col_fg.iter().enumerate().take(c1 + 1).skip(c0) {
                             if !is_fg {
                                 run_start.get_or_insert(c);
                             } else if let Some(gs) = run_start.take() {
-                                let gap_w = (c - gs) as u32;
-                                if gap_w > gap_thresh {
-                                    let gb = BBox {
-                                        x: mask.rx + gs as u32,
-                                        y: by0,
-                                        width: gap_w,
-                                        height: by1 - by0 + 1,
-                                    };
-                                    mark_bbox_in_error_map(&mut error_map, w, h, gb, 0.85);
-                                    offending_pixels += (gap_w as u64) * ((by1 - by0 + 1) as u64);
-                                    max_metric = max_metric.max(gap_w as f64);
-                                    worst_bbox.get_or_insert(gb);
-                                    worst_box_id.get_or_insert_with(|| b.box_id.clone());
-                                    reason.get_or_insert_with(|| {
-                                        format!(
-                                            "anomalous swallowed-glyph gap ({gap_w}px > {gap_thresh}px) in PT-BR text '{}'",
-                                            b.box_id
-                                        )
-                                    });
+                                gaps.push((gs, (c - gs) as u32));
+                            }
+                        }
+
+                        let band_h = (by1 - by0 + 1) as f32;
+                        let gap_thresh = match metrics_gap_thresh {
+                            Some(t) => t,
+                            None => {
+                                let min_word = (band_h * 0.22).max(3.0 * scale_factor);
+                                let max_word = band_h * 0.90;
+                                let mut word_gaps: Vec<f32> = gaps
+                                    .iter()
+                                    .map(|&(_, gw)| gw as f32)
+                                    .filter(|&gw| gw >= min_word && gw <= max_word)
+                                    .collect();
+                                let height_floor = (band_h * 1.05).max(10.0 * scale_factor);
+                                if word_gaps.len() >= 2
+                                    && let Some(med_wg) = median_f32(&mut word_gaps)
+                                {
+                                    (med_wg * 2.4)
+                                        .max(band_h * 0.85)
+                                        .max(10.0 * scale_factor)
+                                        .round() as u32
+                                } else {
+                                    height_floor.round() as u32
                                 }
+                            }
+                        };
+
+                        for (gs, gap_w) in gaps {
+                            if gap_w > gap_thresh {
+                                let gb = BBox {
+                                    x: mask.rx + gs as u32,
+                                    y: by0,
+                                    width: gap_w,
+                                    height: by1 - by0 + 1,
+                                };
+                                mark_bbox_in_error_map(&mut error_map, w, h, gb, 0.85);
+                                offending_pixels += (gap_w as u64) * ((by1 - by0 + 1) as u64);
+                                max_metric = max_metric.max(gap_w as f64);
+                                worst_bbox.get_or_insert(gb);
+                                worst_box_id.get_or_insert_with(|| b.box_id.clone());
+                                reason.get_or_insert_with(|| {
+                                    format!(
+                                        "anomalous swallowed-glyph gap ({gap_w}px > {gap_thresh}px) in PT-BR text '{}'",
+                                        b.box_id
+                                    )
+                                });
                             }
                         }
                     }
@@ -1821,6 +1908,7 @@ fn run_l10n_audit_core(
             }
 
             if expected_lines.len() >= 2 && mask.rh > 0 {
+                let bands = filter_text_line_bands(&detect_line_bands(mask));
                 let mut row_fg = vec![0u32; mask.rh as usize];
                 for dy in 0..mask.rh {
                     let y = mask.ry + dy;
@@ -1834,8 +1922,18 @@ fn run_l10n_audit_core(
                 }
                 let peak = row_fg.iter().copied().max().unwrap_or(0);
                 if peak > 0 {
+                    // When font_metrics is absent and lines are cleanly separated into >= expected bands,
+                    // adapt cell_h to observed band height so HD/HTML text never false-positives on 12px PS1 defaults.
+                    let effective_cell_h = if font_metrics.is_some() {
+                        cell_h
+                    } else if bands.len() >= expected_lines.len() {
+                        median_band_height(&bands, Some(expected_lines.len()))
+                            .map_or(cell_h, |mh| mh.max(cell_h))
+                    } else {
+                        cell_h
+                    };
                     let valley_thresh = 0.15 * peak as f32;
-                    let overlap_limit = (1.75 * cell_h).round() as u32;
+                    let overlap_limit = (1.75 * effective_cell_h).round() as u32;
                     let mut run_start: Option<u32> = None;
                     for (dy, &cnt) in row_fg.iter().enumerate() {
                         if (cnt as f32) > valley_thresh {
@@ -1851,7 +1949,7 @@ fn run_l10n_audit_core(
                                 };
                                 mark_bbox_in_error_map(&mut error_map, w, h, ob, 1.0);
                                 offending_pixels += (mask.rw as u64) * (run_h as u64);
-                                max_metric = max_metric.max(run_h as f64 / cell_h as f64);
+                                max_metric = max_metric.max(run_h as f64 / effective_cell_h as f64);
                                 worst_bbox.get_or_insert(ob);
                                 worst_box_id.get_or_insert_with(|| b.box_id.clone());
                                 reason.get_or_insert_with(|| {
@@ -1874,7 +1972,7 @@ fn run_l10n_audit_core(
                             };
                             mark_bbox_in_error_map(&mut error_map, w, h, ob, 1.0);
                             offending_pixels += (mask.rw as u64) * (run_h as u64);
-                            max_metric = max_metric.max(run_h as f64 / cell_h as f64);
+                            max_metric = max_metric.max(run_h as f64 / effective_cell_h as f64);
                             worst_bbox.get_or_insert(ob);
                             worst_box_id.get_or_insert_with(|| b.box_id.clone());
                             reason.get_or_insert_with(|| {
@@ -1883,6 +1981,57 @@ fn run_l10n_audit_core(
                                     b.box_id, overlap_limit
                                 )
                             });
+                        }
+                    }
+
+                    // Merged-band collision check: when expected lines collapse into fewer bands without
+                    // a clean blank gap (e.g. CSS line-height ~0.55), detect >=2 dense body runs inside one band.
+                    if bands.len() < expected_lines.len() {
+                        for &(by0, by1) in &bands {
+                            let rel_start = (by0 - mask.ry) as usize;
+                            let rel_end = (by1 - mask.ry) as usize;
+                            let band_slice = &row_fg[rel_start..=rel_end];
+                            let band_peak = band_slice.iter().copied().max().unwrap_or(0);
+                            if band_peak == 0 {
+                                continue;
+                            }
+                            let body_thresh = 0.25 * band_peak as f32;
+                            let mut body_runs = 0u32;
+                            let mut br_start: Option<usize> = None;
+                            for (idx, &cnt) in band_slice.iter().enumerate() {
+                                if (cnt as f32) > body_thresh {
+                                    br_start.get_or_insert(idx);
+                                } else if let Some(s) = br_start.take()
+                                    && idx - s >= 6
+                                {
+                                    body_runs += 1;
+                                }
+                            }
+                            if let Some(s) = br_start
+                                && band_slice.len() - s >= 6
+                            {
+                                body_runs += 1;
+                            }
+                            if body_runs >= 2 {
+                                let band_h = by1 - by0 + 1;
+                                let ob = BBox {
+                                    x: mask.rx,
+                                    y: by0,
+                                    width: mask.rw,
+                                    height: band_h,
+                                };
+                                mark_bbox_in_error_map(&mut error_map, w, h, ob, 1.0);
+                                offending_pixels += (mask.rw as u64) * (band_h as u64);
+                                max_metric = max_metric.max(body_runs as f64);
+                                worst_bbox.get_or_insert(ob);
+                                worst_box_id.get_or_insert_with(|| b.box_id.clone());
+                                reason.get_or_insert_with(|| {
+                                    format!(
+                                        "vertical line overlap in '{}' ({body_runs} colliding line bodies merged into single {band_h}px band)",
+                                        b.box_id
+                                    )
+                                });
+                            }
                         }
                     }
                 }

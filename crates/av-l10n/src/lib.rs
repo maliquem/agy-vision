@@ -11,7 +11,7 @@ pub use paddle_dynamic::{
     OcrTextResult, PaddleDynamicEngine, PaddleDynamicStatus, REQUIRED_ORT_API_VERSION,
     TextCandidateBox, ctc_greedy_decode, default_ocr_models_dir, extract_boxes_from_dbnet_map,
     find_untranslated_eastern_chars, inspect_ort_dll, prefilter_text_regions,
-    prepare_rec_tensor_nchw, probe_paddle_dynamic, validate_ort_dll,
+    prepare_rec_tensor_nchw, probe_paddle_dynamic, select_dual_ocr_candidate, validate_ort_dll,
 };
 pub use rules::{
     L10nAuditReport, L10nFinding, QuickL10nInput, audit_image_l10n, audit_manifest_l10n,
