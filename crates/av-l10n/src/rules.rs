@@ -16,7 +16,7 @@ use av_video::{BBox, write_diagnostic_2x2};
 use image::RgbaImage;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,22 +197,37 @@ fn expected_lines_from_text(expected_text: Option<&str>) -> Vec<String> {
 }
 
 fn dominant_bg_rgb(img: &RgbaImage, rx: u32, ry: u32, rw: u32, rh: u32) -> [u8; 3] {
-    let mut buckets: HashMap<u32, (u32, u64, u64, u64)> = HashMap::new();
+    let mut counts = vec![0u32; 32 * 32 * 32];
+    let mut best_key = 0usize;
+    let mut best_cnt = 0u32;
     for y in ry..ry + rh {
         for x in rx..rx + rw {
             let [r, g, b, _] = img.get_pixel(x, y).0;
-            let key = (((r as u32) >> 3) << 10) | (((g as u32) >> 3) << 5) | ((b as u32) >> 3);
-            let entry = buckets.entry(key).or_insert((0, 0, 0, 0));
-            entry.0 += 1;
-            entry.1 += r as u64;
-            entry.2 += g as u64;
-            entry.3 += b as u64;
+            let key = (((r as usize) >> 3) << 10) | (((g as usize) >> 3) << 5) | ((b as usize) >> 3);
+            let c = counts[key] + 1;
+            counts[key] = c;
+            if c > best_cnt {
+                best_cnt = c;
+                best_key = key;
+            }
         }
     }
-    let Some((_, (cnt, sr, sg, sb))) = buckets.into_iter().max_by_key(|(_, v)| v.0) else {
+    if best_cnt == 0 {
         return [0, 0, 0];
-    };
-    let c = cnt.max(1) as u64;
+    }
+    let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
+    for y in ry..ry + rh {
+        for x in rx..rx + rw {
+            let [r, g, b, _] = img.get_pixel(x, y).0;
+            let key = (((r as usize) >> 3) << 10) | (((g as usize) >> 3) << 5) | ((b as usize) >> 3);
+            if key == best_key {
+                sr += r as u64;
+                sg += g as u64;
+                sb += b as u64;
+            }
+        }
+    }
+    let c = best_cnt as u64;
     [(sr / c) as u8, (sg / c) as u8, (sb / c) as u8]
 }
 
