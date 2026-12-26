@@ -15,11 +15,37 @@ use av_video::{
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+thread_local! {
+    static IN_VERIFY_VISUAL: Cell<bool> = const { Cell::new(false) };
+}
+
+struct VerifyVisualSidecarGuard {
+    prev: bool,
+}
+
+impl VerifyVisualSidecarGuard {
+    fn enter() -> Self {
+        let prev = IN_VERIFY_VISUAL.with(|f| {
+            let p = f.get();
+            f.set(true);
+            p
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for VerifyVisualSidecarGuard {
+    fn drop(&mut self) {
+        IN_VERIFY_VISUAL.with(|f| f.set(self.prev));
+    }
+}
 
 const CACHE_SCHEMA_VERSION: u32 = 2;
 const MAX_COMPACT_DEFECTS: usize = 5;
@@ -936,6 +962,7 @@ pub fn verify_visual(
     ledger: Option<&QaLedger>,
     params: &VerifyVisualParams,
 ) -> Result<VerifyVisualReport> {
+    let _sidecar_guard = VerifyVisualSidecarGuard::enter();
     let start = Instant::now();
     let targets = expand_targets(&params.targets)?;
     let temp_scratch = tempfile::Builder::new().prefix("av_verify_").tempdir()?;
@@ -1307,6 +1334,9 @@ pub(crate) fn write_vision_autoqa_sidecar(
     cache_hit: bool,
     estimated_tokens_saved: u64,
 ) {
+    if tool != "verify-visual" && IN_VERIFY_VISUAL.with(|f| f.get()) {
+        return;
+    }
     let Some(dir) = resolve_autoqa_dir() else {
         return;
     };

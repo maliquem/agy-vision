@@ -1986,16 +1986,16 @@ fn verify_visual_cache_loop_fsm_diff_dom_and_mcp_token_budget() {
     assert_eq!(sidecar["verdict"], "PASS");
     assert_eq!(sidecar["cacheHit"], true);
 
-    // 8. Verify top-level DOM probe keeps window.parent === window & query string intact
+    // 8. Verify top-level DOM probe keeps window.parent === window & query string intact + single sidecar event per verify-visual
     if let Ok(real_browser) = av_cli::html_capture::resolve_headless_browser(None) {
         let top_html = dir.path().join("top_level_check.html");
         std::fs::write(
             &top_html,
-            r#"<!DOCTYPE html><html><head><style>body{margin:0;background:#111;color:#eee;font:18px sans-serif}</style></head><body><div id="msg">init</div><script>if(window.parent===window && location.search.indexOf('theme=light')>=0){document.getElementById('msg').textContent='TOP_LEVEL_OK';}else{var b=document.createElement('img');b.src='missing_parent.png';document.body.appendChild(b);}</script></body></html>"#,
+            r#"<!DOCTYPE html><html><head><style>body{margin:0;padding:24px;background:#111;color:#eee;font:18px sans-serif}</style></head><body><div id="msg">init</div><script>if(window.parent===window && location.search.indexOf('theme=light')>=0){document.getElementById('msg').textContent='TOP_LEVEL_OK';}else{var b=document.createElement('img');b.src='missing_parent.png';document.body.appendChild(b);}</script></body></html>"#,
         )
         .unwrap();
         let cap_top = av_cli::html_capture::capture_html(&av_cli::html_capture::CaptureHtmlParams {
-            html_path: top_html,
+            html_path: top_html.clone(),
             out_dir: Some(dir.path().join("top_out")),
             width: 800,
             height: 600,
@@ -2006,6 +2006,34 @@ fn verify_visual_cache_loop_fsm_diff_dom_and_mcp_token_budget() {
         })
         .unwrap();
         assert!(cap_top.passed, "expected top-level window.parent===window & query check to pass: {cap_top:#?}");
+
+        let html_sidecar_dir = dir.path().join("html_sidecar");
+        let vv_html = Command::new(exe)
+            .env("AGY_VISION_AUTOQA_DIR", &html_sidecar_dir)
+            .args([
+                "verify-visual",
+                "--ledger",
+                ledger_path.to_str().unwrap(),
+                "--color-scheme",
+                "dark",
+                "--query",
+                "theme=light",
+                top_html.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            vv_html.status.success(),
+            "vv_html failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&vv_html.stdout),
+            String::from_utf8_lossy(&vv_html.stderr)
+        );
+        let ev_lines: Vec<String> = std::fs::read_to_string(html_sidecar_dir.join("verify-events.jsonl"))
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(ev_lines.len(), 1, "verify-visual on HTML must emit exactly 1 sidecar event, got: {ev_lines:?}");
     }
     let _ = MaxTokensMode::Compact;
 }
