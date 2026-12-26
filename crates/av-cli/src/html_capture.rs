@@ -671,8 +671,12 @@ fn write_dom_probe_copy(
   }
   function isVisible(el, win) {
     if (!el || el.nodeType !== 1) return false;
+    if (typeof el.checkVisibility === "function" && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+    var det = el.closest && el.closest("details:not([open])");
+    if (det && !(el.closest("summary") && det.contains(el.closest("summary")))) return false;
     var cs = win.getComputedStyle(el);
     if (!cs || cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0.01) return false;
+    if (el.getClientRects && el.getClientRects().length === 0) return false;
     var r = el.getBoundingClientRect();
     return r.width >= 4 && r.height >= 4;
   }
@@ -884,7 +888,12 @@ fn write_dom_probe_copy(
       node = document.createElement("script");
       node.id = "__av_dom_probe__";
       node.type = "application/json";
-      (document.documentElement || document.body).appendChild(node);
+      var host = document.head || document.documentElement || document.body;
+      if (host.firstChild) {
+        host.insertBefore(node, host.firstChild);
+      } else {
+        host.appendChild(node);
+      }
     }
     node.textContent = JSON.stringify(out).replace(/<\//g, "<\\/");
   }
