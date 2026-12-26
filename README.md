@@ -14,7 +14,7 @@ O workspace é compilado para o toolchain `x86_64-pc-windows-gnullvm` (configura
 | `av-video` | Auditoria paralela por tiles `64x64`, 7 regras determinísticas de renderização, diff golden e pranchas PNG 2×2 | `rayon`, `image` (PNG only), `av-format` |
 | `av-audio` | Leitura/escrita IEEE Float32 pré-clamp (com fallback PCM) e 4 regras DSP determinísticas | `hound`, `realfft`, `av-format` |
 | `av-l10n` | QA determinístico de localização/tradução de jogos: 7 regras `L10N_*`, PaddleOCR v4 ONNX dinâmico (`load-dynamic`, zero `cc`) + Stage 0 pure-Rust + ponte `gametrans` | `ort` (`load-dynamic`), `libloading`, `rayon`, `image`, `av-format`, `av-video`, `av-audio` |
-| `av-cli` | Binário `agy-vision`, subcomandos CLI, captura HTML headless, setup OCR, FSM anti-atalho em `qa_ledger.redb`, gerador HTML e servidor MCP `stdio` (12 tools) | `clap`, `redb`, `postcard`, `av-format`, `av-video`, `av-audio`, `av-l10n` |
+| `av-cli` | Binário `agy-vision`, subcomandos CLI (`verify-visual`, `capture-html`, etc.), cache BLAKE3, captura HTML paralela com telemetria DOM, FSM anti-atalho em `qa_ledger.redb`, gerador HTML e servidor MCP `stdio` (13 tools) | `clap`, `redb`, `postcard`, `av-format`, `av-video`, `av-audio`, `av-l10n` |
 
 ---
 
@@ -294,6 +294,9 @@ cargo test --workspace
 Códigos de saída: `0` = aprovado (`passed`/`ready`), `2` = reprovado ou bloqueado pela auditoria, `1` = erro de I/O, formato, argumento ou gate.
 
 ```powershell
+# Verificação visual fechada (PNG / RQABUF / HTML / manifest.json / diretório) com cache BLAKE3 e loop FSM
+agy-vision verify-visual --target captures/ --profile auto --loop-id ui_pass --project my-app --out-dir out/diag
+
 # Auditoria stateless de um único manifesto (gera JSON + diag_*.png)
 agy-vision check-dump --manifest captures/scene_a/manifest.json --out-dir out/diag --profile full
 
@@ -338,10 +341,10 @@ agy-vision capture-html --html-path .\out\gallery.html --color-scheme both --out
 O servidor implementa JSON-RPC 2.0 sobre `stdin`/`stdout` (protocolo `2024-11-05`) detectando automaticamente framing **NDJSON** (uma linha JSON por mensagem) ou **`Content-Length`** (cabeçalho HTTP-style, limite de `16 MiB` por mensagem).
 
 Perfis suportados via `--profile`:
-- `full` (padrão): expõe todas as **12 tools** e executa vídeo + áudio (+ `av-l10n` quando `l10n` estiver presente no manifesto).
-- `visual`: expõe **8 tools** (7 tools de vídeo/suíte + `av_capture_html`) e executa apenas regras de vídeo.
-- `audio`: executa apenas regras de áudio e oculta/desabilita golden diff, `capture-html` e tools `l10n`.
-- `l10n`: expõe **10 tools** (`av_suite_status`, `av_run_scene`, `av_run_batch`, `av_check_dump`, `av_check_l10n`, `av_plan_l10n`, `av_ocr_status`, `av_setup_ocr`, `av_capture_html`, `av_build_gallery`) e executa apenas regras de localização.
+- `full` (padrão): expõe todas as **13 tools** e executa vídeo + áudio (+ `av-l10n` quando `l10n` estiver presente no manifesto).
+- `visual`: expõe **9 tools** (7 tools de vídeo/suíte + `av_verify_visual` + `av_capture_html`) e executa regras visuais/UI/textura.
+- `audio`: executa apenas regras de áudio e oculta/desabilita `av_verify_visual`, golden diff, `capture-html` e tools `l10n`.
+- `l10n`: expõe **11 tools** (`av_verify_visual`, `av_suite_status`, `av_run_scene`, `av_run_batch`, `av_check_dump`, `av_check_l10n`, `av_plan_l10n`, `av_ocr_status`, `av_setup_ocr`, `av_capture_html`, `av_build_gallery`) e executa apenas regras de localização.
 
 #### Snippet para Antigravity / Claude Code
 
@@ -366,6 +369,7 @@ Perfis suportados via `--profile`:
 
 | Tool | Obrigatórios | Opcionais | Descrição |
 | :--- | :--- | :--- | :--- |
+| `av_verify_visual` | `targets` | `before_targets`, `profile`, `loop_id`, `project_id`, `max_iterations`, `out_dir`, `max_tokens_mode`, `ledger_path`, `color_scheme`, `width`, `height`, `query`, `browser_bin`, `target_lang`, `expected_text`, `verbose` | Entry point universal closed-loop: autodetecta `.png`/`.rqabuf`/`.html`/`manifest.json`/diretório, usa cache BLAKE3 em `qa_ledger.redb` (`<5ms` em hits), roda regras `TEX_*`/`UI_*`/`UI_DOM_*`/`VIS_*`, rastreia iterações (`PASS`/`FIX_AND_RETRY`/`STAGNATED_ESCALATE`), gera no máximo 1 `diag_summary.png` em falhas e emite JSON ultra-compacto + `visual_inspector_model: "flash"` + `fix_model` calibrado. |
 | `av_suite_status` | `project_id` | `ledger_path`, `binary_path`, `verbose` | Revalida o BLAKE3 do binário no disco e retorna o estado FSM das cenas em `qa_ledger.redb`. |
 | `av_run_scene` | `manifest_path` | `ledger_path`, `diag_out_dir`, `profile`, `exec_command`, `verbose` | Executa comando opcional, audita o manifesto, grava o resultado no ledger e retorna o relatório. |
 | `av_run_batch` | `manifests` | `ledger_path`, `diag_out_dir`, `profile`, `verbose` | Pré-registra e audita uma lista de manifestos no ledger. |

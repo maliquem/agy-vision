@@ -45,6 +45,10 @@ fn default_timeout_ms() -> u64 {
     DEFAULT_TIMEOUT_MS
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HtmlViewportVariant {
     pub name: String,
@@ -89,6 +93,8 @@ pub struct CaptureHtmlParams {
     pub expected_text: Option<String>,
     #[serde(default)]
     pub roi: Option<[u32; 4]>,
+    #[serde(default = "default_true")]
+    pub check_dom: bool,
 }
 
 impl Default for CaptureHtmlParams {
@@ -109,8 +115,35 @@ impl Default for CaptureHtmlParams {
             source_lang: None,
             expected_text: None,
             roi: None,
+            check_dom: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomDefect {
+    pub rule_id: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<[u32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    pub metric: f64,
+    pub threshold: f64,
+    pub fix_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomTelemetrySummary {
+    pub client_width: u32,
+    pub scroll_width: u32,
+    pub client_height: u32,
+    pub scroll_height: u32,
+    pub broken_images: usize,
+    pub font_errors: usize,
+    pub clipped_text_count: usize,
+    pub overlap_count: usize,
+    pub alignment_drift_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +169,10 @@ pub struct HtmlVariantResult {
     pub metrics: BlankFrameMetrics,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l10n: Option<L10nAuditReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dom_telemetry: Option<DomTelemetrySummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dom_findings: Vec<DomDefect>,
     pub failed_rules: Vec<String>,
     pub diagnostics: Vec<PathBuf>,
 }
@@ -397,7 +434,8 @@ fn run_browser_once(
     virtual_time_ms: u32,
     timeout: Duration,
     png_path: &Path,
-    uri: &str,
+    target_uri: &str,
+    dump_dom: bool,
 ) -> Result<(bool, String, String)> {
     // Verified on local Chromium/Edge: Blink PreferredColorScheme::kDark = 0, kLight = 1.
     let scheme_arg = if variant.color_scheme == "dark" {
@@ -425,11 +463,14 @@ fn run_browser_once(
     .arg(format!("--user-data-dir={}", user_data_dir.display()))
     .arg(format!("--window-size={},{}", variant.width, variant.height))
     .arg(format!("--virtual-time-budget={virtual_time_ms}"))
-    .arg(format!("--screenshot={}", png_path.display()))
-    .arg(uri)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    .arg(format!("--screenshot={}", png_path.display()));
+    if dump_dom {
+        cmd.arg("--dump-dom");
+    }
+    cmd.arg(target_uri)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -542,8 +583,321 @@ fn push_unique_rule(rules: &mut Vec<String>, rule: &str) {
     }
 }
 
-/// Captures a local `.html` file headlessly in isolated mode (without stealing desktop focus)
-/// and runs deterministic blank-frame plus optional `av-l10n` checks on each rendered PNG.
+fn html_attr_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDomProbePayload {
+    ok: bool,
+    client_width: u32,
+    scroll_width: u32,
+    client_height: u32,
+    scroll_height: u32,
+    #[serde(default)]
+    broken_images: usize,
+    #[serde(default)]
+    font_errors: usize,
+    #[serde(default)]
+    clipped_text_count: usize,
+    #[serde(default)]
+    overlap_count: usize,
+    #[serde(default)]
+    alignment_drift_count: usize,
+    #[serde(default)]
+    defects: Vec<DomDefect>,
+}
+
+fn write_dom_probe_wrapper(dir: &Path, target_uri: &str) -> Result<String> {
+    let escaped = html_attr_escape(target_uri);
+    let wrapper_html = format!(
+        r##"<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin:0;padding:0;overflow:hidden;background:transparent">
+<iframe id="av_frame" src="{escaped}" style="position:fixed;inset:0;width:100vw;height:100vh;border:0;margin:0;padding:0"></iframe>
+<script>
+(function() {{
+  function sel(el) {{
+    if (!el || !el.tagName) return "";
+    var s = el.tagName.toLowerCase();
+    if (el.id) s += "#" + el.id;
+    else if (typeof el.className === "string" && el.className.trim()) {{
+      var parts = el.className.trim().split(/\s+/).slice(0, 2);
+      if (parts.length) s += "." + parts.join(".");
+    }}
+    return s.slice(0, 48);
+  }}
+  function rectArr(r) {{
+    return [Math.max(0, Math.round(r.left)), Math.max(0, Math.round(r.top)), Math.max(1, Math.round(r.width)), Math.max(1, Math.round(r.height))];
+  }}
+  function isVisible(el, win) {{
+    if (!el || el.nodeType !== 1) return false;
+    var cs = win.getComputedStyle(el);
+    if (!cs || cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0.01) return false;
+    var r = el.getBoundingClientRect();
+    return r.width >= 4 && r.height >= 4;
+  }}
+  function hasDirectText(el) {{
+    for (var i = 0; i < el.childNodes.length; i++) {{
+      var n = el.childNodes[i];
+      if (n.nodeType === 3 && n.textContent && n.textContent.trim().length > 0) return true;
+    }}
+    return false;
+  }}
+  function runProbe() {{
+    var frame = document.getElementById("av_frame");
+    var d = frame && frame.contentDocument;
+    var win = d && d.defaultView;
+    var out = {{
+      ok: !!(d && win && d.documentElement),
+      client_width: 0,
+      scroll_width: 0,
+      client_height: 0,
+      scroll_height: 0,
+      broken_images: 0,
+      font_errors: 0,
+      clipped_text_count: 0,
+      overlap_count: 0,
+      alignment_drift_count: 0,
+      defects: []
+    }};
+    if (out.ok) {{
+      var docEl = d.documentElement;
+      var cw = docEl.clientWidth || 0;
+      var sw = Math.max(docEl.scrollWidth || 0, d.body ? (d.body.scrollWidth || 0) : 0);
+      var ch = docEl.clientHeight || 0;
+      var sh = Math.max(docEl.scrollHeight || 0, d.body ? (d.body.scrollHeight || 0) : 0);
+      out.client_width = cw;
+      out.scroll_width = sw;
+      out.client_height = ch;
+      out.scroll_height = sh;
+
+      if (cw > 0 && sw > cw + 2) {{
+        var diff = sw - cw;
+        out.defects.push({{
+          rule_id: "UI_DOM_OVERFLOW",
+          message: "Horizontal overflow: scrollWidth " + sw + "px > clientWidth " + cw + "px",
+          bbox: [0, 0, cw, ch],
+          selector: "html",
+          metric: diff,
+          threshold: 2.0,
+          fix_hint: "Fix wide fixed-width elements or add flex-wrap/min-width:0 (+" + diff + "px)."
+        }});
+      }}
+
+      var imgs = d.images || [];
+      for (var i = 0; i < imgs.length; i++) {{
+        var img = imgs[i];
+        var ics = win.getComputedStyle(img);
+        if (!ics || ics.display === "none" || ics.visibility === "hidden") continue;
+        var src = img.getAttribute("src") || "";
+        if (src && img.complete && img.naturalWidth === 0) {{
+          out.broken_images++;
+          if (out.broken_images <= 5) {{
+            out.defects.push({{
+              rule_id: "UI_DOM_BROKEN_IMAGE",
+              message: "Broken image failed to load: " + src.slice(0, 60),
+              bbox: rectArr(img.getBoundingClientRect()),
+              selector: sel(img),
+              metric: 0.0,
+              threshold: 1.0,
+              fix_hint: "Fix broken <img> src path or missing image asset."
+            }});
+          }}
+        }}
+      }}
+
+      if (d.fonts && typeof d.fonts.forEach === "function") {{
+        d.fonts.forEach(function(face) {{
+          if (face.status === "error") {{
+            out.font_errors++;
+            if (out.font_errors <= 5) {{
+              out.defects.push({{
+                rule_id: "UI_DOM_FONT_FALLBACK",
+                message: "Webfont failed to load: " + (face.family || "unknown"),
+                bbox: null,
+                selector: "font-face",
+                metric: 1.0,
+                threshold: 0.0,
+                fix_hint: "Fix @font-face src URL/format or bundle local fallback."
+              }});
+            }}
+          }}
+        }});
+      }}
+
+      var allEls = d.body ? d.body.querySelectorAll("*") : [];
+      var interactiveOrLeaf = [];
+      for (var j = 0; j < allEls.length; j++) {{
+        var el = allEls[j];
+        var tag = el.tagName;
+        if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "SVG" || tag === "PATH") continue;
+        if (!isVisible(el, win)) continue;
+        var cs = win.getComputedStyle(el);
+        var r = el.getBoundingClientRect();
+        var direct = hasDirectText(el);
+        if (direct && el.textContent.trim().length > 0) {{
+          var clipX = (cs.overflowX === "hidden" || cs.overflowX === "clip") && (el.scrollWidth > el.clientWidth + 2);
+          var clipY = (cs.overflowY === "hidden" || cs.overflowY === "clip") && (el.scrollHeight > el.clientHeight + 2);
+          if (clipX || clipY) {{
+            out.clipped_text_count++;
+            if (out.clipped_text_count <= 5) {{
+              var overPx = Math.max(el.scrollWidth - el.clientWidth, el.scrollHeight - el.clientHeight);
+              out.defects.push({{
+                rule_id: "UI_DOM_CLIPPED_TEXT",
+                message: "Clipped text in " + sel(el) + " (overflow +" + overPx + "px)",
+                bbox: rectArr(r),
+                selector: sel(el),
+                metric: overPx,
+                threshold: 2.0,
+                fix_hint: "Widen container, enable wrap, or shorten text in " + sel(el) + "."
+              }});
+            }}
+          }}
+        }}
+
+        var isInteractive = el.matches("button,a[href],input:not([type=hidden]),select,textarea,[role=button],[role=tab]");
+        if ((isInteractive || (direct && el.children.length === 0)) && cs.pointerEvents !== "none" && interactiveOrLeaf.length < 180) {{
+          interactiveOrLeaf.push({{ el: el, r: r, s: sel(el) }});
+        }}
+
+        if ((cs.display === "flex" || cs.display === "inline-flex" || cs.display === "grid" || cs.display === "inline-grid") && el.children.length >= 2) {{
+          if (cs.display.indexOf("flex") >= 0 && cs.flexDirection && cs.flexDirection.indexOf("column") >= 0) continue;
+          var visKids = [];
+          for (var k = 0; k < el.children.length; k++) {{
+            var kc = el.children[k];
+            if (!isVisible(kc, win)) continue;
+            var kcs = win.getComputedStyle(kc);
+            if (kcs.position === "absolute" || kcs.position === "fixed") continue;
+            visKids.push({{ el: kc, r: kc.getBoundingClientRect(), cs: kcs }});
+          }}
+          if (visKids.length >= 2) {{
+            var align = cs.alignItems || "";
+            for (var a = 0; a < visKids.length - 1; a++) {{
+              var k1 = visKids[a];
+              var k2 = visKids[a + 1];
+              var ovY = Math.min(k1.r.bottom, k2.r.bottom) - Math.max(k1.r.top, k2.r.top);
+              var minH = Math.min(k1.r.height, k2.r.height);
+              if (minH <= 0 || ovY < minH * 0.5) continue;
+              if (k1.cs.alignSelf !== "auto" || k2.cs.alignSelf !== "auto") continue;
+              var drift = 0;
+              if (align === "center") {{
+                var cy1 = k1.r.top + k1.r.height / 2;
+                var cy2 = k2.r.top + k2.r.height / 2;
+                drift = Math.abs(cy1 - cy2);
+              }} else if (Math.abs(k1.r.height - k2.r.height) <= 2) {{
+                drift = Math.abs(k1.r.top - k2.r.top);
+              }}
+              if (drift >= 2 && drift <= 8) {{
+                out.alignment_drift_count++;
+                if (out.alignment_drift_count <= 4) {{
+                  out.defects.push({{
+                    rule_id: "UI_DOM_ALIGNMENT_DRIFT",
+                    message: "Sibling alignment drift of " + Math.round(drift) + "px in " + sel(el),
+                    bbox: rectArr(el.getBoundingClientRect()),
+                    selector: sel(el),
+                    metric: drift,
+                    threshold: 1.5,
+                    fix_hint: "Align flex/grid row items in " + sel(el) + " (align-items/line-height)."
+                  }});
+                }}
+                break;
+              }}
+            }}
+          }}
+        }}
+      }}
+
+      for (var p = 0; p < interactiveOrLeaf.length; p++) {{
+        var A = interactiveOrLeaf[p];
+        for (var q = p + 1; q < interactiveOrLeaf.length; q++) {{
+          var B = interactiveOrLeaf[q];
+          if (A.el.contains(B.el) || B.el.contains(A.el)) continue;
+          var ix = Math.min(A.r.right, B.r.right) - Math.max(A.r.left, B.r.left);
+          var iy = Math.min(A.r.bottom, B.r.bottom) - Math.max(A.r.top, B.r.top);
+          if (ix > 3 && iy > 3) {{
+            var minArea = Math.min(A.r.width * A.r.height, B.r.width * B.r.height);
+            if (minArea > 0 && (ix * iy) / minArea > 0.08) {{
+              out.overlap_count++;
+              if (out.overlap_count <= 5) {{
+                out.defects.push({{
+                  rule_id: "UI_DOM_OVERLAP",
+                  message: "Overlapping UI elements: " + A.s + " and " + B.s,
+                  bbox: [
+                    Math.max(0, Math.round(Math.max(A.r.left, B.r.left))),
+                    Math.max(0, Math.round(Math.max(A.r.top, B.r.top))),
+                    Math.max(1, Math.round(ix)),
+                    Math.max(1, Math.round(iy))
+                  ],
+                  selector: A.s + " x " + B.s,
+                  metric: (ix * iy) / minArea,
+                  threshold: 0.08,
+                  fix_hint: "Separate overlapping elements (" + A.s + " / " + B.s + ")."
+                }});
+              }}
+            }}
+          }}
+        }}
+      }}
+    }}
+
+    var node = document.getElementById("__av_dom_probe__");
+    if (!node) {{
+      node = document.createElement("script");
+      node.id = "__av_dom_probe__";
+      node.type = "application/json";
+      document.body.appendChild(node);
+    }}
+    node.textContent = JSON.stringify(out).replace(/<\//g, "<\\/");
+  }}
+
+  var f = document.getElementById("av_frame");
+  function scheduleProbe() {{
+    runProbe();
+    if (typeof requestAnimationFrame === "function") {{
+      requestAnimationFrame(function() {{ setTimeout(runProbe, 80); }});
+    }}
+  }}
+  if (f) {{
+    f.addEventListener("load", scheduleProbe);
+    if (f.contentDocument && f.contentDocument.readyState === "complete") {{
+      scheduleProbe();
+    }}
+  }}
+}})();
+</script>
+</body>
+</html>"##
+    );
+    let wrapper_path = dir.join("av_dom_probe_wrapper.html");
+    std::fs::write(&wrapper_path, wrapper_html)?;
+    path_to_file_uri(&wrapper_path, None)
+}
+
+fn parse_dom_probe_from_stdout(stdout: &str) -> Option<RawDomProbePayload> {
+    let marker = "id=\"__av_dom_probe__\"";
+    let idx = stdout.find(marker)?;
+    let after_marker = &stdout[idx..];
+    let gt = after_marker.find('>')?;
+    let json_start = &after_marker[gt + 1..];
+    let end = json_start.find("</script>")?;
+    let raw_json = json_start[..end].trim();
+    if raw_json.is_empty() {
+        return None;
+    }
+    let payload: RawDomProbePayload = serde_json::from_str(raw_json).ok()?;
+    if !payload.ok {
+        return None;
+    }
+    Some(payload)
+}
+
+/// Captures a local `.html` file headlessly in isolated mode (without stealing desktop focus),
+/// runs variants in parallel, and performs blank-frame + real DOM layout telemetry + optional `av-l10n` checks.
 pub fn capture_html(params: &CaptureHtmlParams) -> Result<HtmlCaptureReport> {
     if !params.html_path.is_file() {
         return Err(CliError::NotFound(format!(
@@ -563,10 +917,6 @@ pub fn capture_html(params: &CaptureHtmlParams) -> Result<HtmlCaptureReport> {
     };
     std::fs::create_dir_all(&out_dir)?;
 
-    let user_data_dir = tempfile::Builder::new()
-        .prefix("agy_vision_html_")
-        .tempdir()?;
-
     let stem = params
         .html_path
         .file_stem()
@@ -577,11 +927,15 @@ pub fn capture_html(params: &CaptureHtmlParams) -> Result<HtmlCaptureReport> {
     let run_l10n =
         params.check_l10n || params.target_lang.is_some() || params.expected_text.is_some();
 
-    let mut used_names = HashSet::new();
-    let mut captures = Vec::with_capacity(variants.len());
-    let mut all_failed_rules = Vec::new();
-    let mut all_diagnostics = Vec::new();
+    struct PreparedVariant<'a> {
+        variant: &'a HtmlViewportVariant,
+        safe_var: String,
+        png_path: PathBuf,
+        uri: String,
+    }
 
+    let mut used_names = HashSet::new();
+    let mut prepared = Vec::with_capacity(variants.len());
     for (idx, variant) in variants.iter().enumerate() {
         let mut safe_var = sanitize_filename_token(&variant.name);
         if !used_names.insert(safe_var.clone()) {
@@ -592,124 +946,217 @@ pub fn capture_html(params: &CaptureHtmlParams) -> Result<HtmlCaptureReport> {
         if png_path.exists() {
             let _ = std::fs::remove_file(&png_path);
         }
-
         let uri = path_to_file_uri(&params.html_path, variant.query.as_deref())?;
-        let (_ok1, out1, err1) = run_browser_once(
-            &browser_bin,
-            "--headless=new",
-            user_data_dir.path(),
+        prepared.push(PreparedVariant {
             variant,
-            virtual_time_ms,
-            timeout,
-            &png_path,
-            &uri,
-        )?;
-        if !png_path.is_file() {
-            let (ok2, out2, err2) = run_browser_once(
-                &browser_bin,
-                "--headless",
-                user_data_dir.path(),
-                variant,
-                virtual_time_ms,
-                timeout,
-                &png_path,
-                &uri,
-            )?;
-            if !png_path.is_file() {
-                let first_detail = format_output_snippet(&err1, &out1);
-                let detail = format_output_snippet(&err2, &out2);
-                let suffix = if ok2 {
-                    " (process exited 0 without creating screenshot)"
-                } else {
-                    ""
-                };
-                return Err(CliError::CommandFailed(format!(
-                    "headless browser '{}' failed to produce screenshot '{}' for variant '{}'{suffix}{}{}",
-                    browser_bin.display(),
-                    png_path.display(),
-                    variant.name,
-                    first_detail,
-                    detail
-                )));
-            }
-        }
-
-        let rgba = image::open(&png_path)
-            .map_err(|e| {
-                CliError::CommandFailed(format!(
-                    "failed to decode captured PNG '{}': {e}",
-                    png_path.display()
-                ))
-            })?
-            .to_rgba8();
-
-        let (blank_frame_passed, metrics) = analyze_blank_frame(&rgba);
-        let mut variant_failed_rules = Vec::new();
-        let mut variant_diagnostics = Vec::new();
-
-        if !blank_frame_passed {
-            push_unique_rule(&mut variant_failed_rules, "VIS_SOLID_OR_BLANK_FRAME");
-            push_unique_rule(&mut all_failed_rules, "VIS_SOLID_OR_BLANK_FRAME");
-            let diag_path = out_dir.join(format!("diag_VIS_SOLID_OR_BLANK_FRAME_{safe_var}.png"));
-            let err_map = vec![1.0f32; (rgba.width() as usize) * (rgba.height() as usize)];
-            let bbox = BBox {
-                x: 0,
-                y: 0,
-                width: rgba.width(),
-                height: rgba.height(),
-            };
-            write_diagnostic_2x2(&rgba, &rgba, &err_map, bbox, &diag_path)?;
-            variant_diagnostics.push(diag_path.clone());
-            all_diagnostics.push(diag_path);
-        }
-
-        let l10n = if run_l10n {
-            let l10n_diag_dir = out_dir.join(format!("l10n_{safe_var}"));
-            let input = QuickL10nInput {
-                image_path: png_path.clone(),
-                target_lang: params.target_lang.clone(),
-                source_lang: params.source_lang.clone(),
-                expected_text: params.expected_text.clone(),
-                roi: params.roi,
-                border_inset_px: 2,
-                enable_paddle_ocr: true,
-                ..Default::default()
-            };
-            let rep = audit_image_l10n(&input, &l10n_diag_dir)?;
-            for f in &rep.findings {
-                if !f.passed {
-                    push_unique_rule(&mut variant_failed_rules, &f.rule_id);
-                    push_unique_rule(&mut all_failed_rules, &f.rule_id);
-                }
-            }
-            for d in &rep.diagnostics {
-                variant_diagnostics.push(d.clone());
-                all_diagnostics.push(d.clone());
-            }
-            Some(rep)
-        } else {
-            None
-        };
-
-        let variant_passed = variant_failed_rules.is_empty();
-        captures.push(HtmlVariantResult {
-            name: variant.name.clone(),
-            width: variant.width,
-            height: variant.height,
-            color_scheme: variant.color_scheme.clone(),
-            uri,
+            safe_var,
             png_path,
-            passed: variant_passed,
-            blank_frame_passed,
-            metrics,
-            l10n,
-            failed_rules: variant_failed_rules,
-            diagnostics: variant_diagnostics,
+            uri,
         });
+    }
+
+    let browser_bin_ref = browser_bin.as_path();
+    let out_dir_ref = out_dir.as_path();
+    let results: Vec<Result<HtmlVariantResult>> = std::thread::scope(|s| {
+        let handles: Vec<_> = prepared
+            .into_iter()
+            .map(|item| {
+                s.spawn(move || -> Result<HtmlVariantResult> {
+                    let user_data_dir = tempfile::Builder::new()
+                        .prefix("agy_vision_html_")
+                        .tempdir()?;
+
+                    let launch_uri = if params.check_dom {
+                        write_dom_probe_wrapper(user_data_dir.path(), &item.uri)?
+                    } else {
+                        item.uri.clone()
+                    };
+
+                    let (_ok1, out1, err1) = run_browser_once(
+                        browser_bin_ref,
+                        "--headless=new",
+                        user_data_dir.path(),
+                        item.variant,
+                        virtual_time_ms,
+                        timeout,
+                        &item.png_path,
+                        &launch_uri,
+                        params.check_dom,
+                    )?;
+                    let mut dom_stdout = out1.clone();
+
+                    if !item.png_path.is_file() {
+                        let (ok2, out2, err2) = run_browser_once(
+                            browser_bin_ref,
+                            "--headless",
+                            user_data_dir.path(),
+                            item.variant,
+                            virtual_time_ms,
+                            timeout,
+                            &item.png_path,
+                            &item.uri,
+                            false,
+                        )?;
+                        dom_stdout.clear();
+                        if !item.png_path.is_file() {
+                            let first_detail = format_output_snippet(&err1, &out1);
+                            let detail = format_output_snippet(&err2, &out2);
+                            let suffix = if ok2 {
+                                " (process exited 0 without creating screenshot)"
+                            } else {
+                                ""
+                            };
+                            return Err(CliError::CommandFailed(format!(
+                                "headless browser '{}' failed to produce screenshot '{}' for variant '{}'{suffix}{}{}",
+                                browser_bin_ref.display(),
+                                item.png_path.display(),
+                                item.variant.name,
+                                first_detail,
+                                detail
+                            )));
+                        }
+                    }
+
+                    let rgba = image::open(&item.png_path)
+                        .map_err(|e| {
+                            CliError::CommandFailed(format!(
+                                "failed to decode captured PNG '{}': {e}",
+                                item.png_path.display()
+                            ))
+                        })?
+                        .to_rgba8();
+
+                    let (blank_frame_passed, metrics) = analyze_blank_frame(&rgba);
+                    let mut variant_failed_rules = Vec::new();
+                    let mut variant_diagnostics = Vec::new();
+
+                    if !blank_frame_passed {
+                        push_unique_rule(&mut variant_failed_rules, "VIS_SOLID_OR_BLANK_FRAME");
+                        let diag_path = out_dir_ref
+                            .join(format!("diag_VIS_SOLID_OR_BLANK_FRAME_{}.png", item.safe_var));
+                        let err_map =
+                            vec![1.0f32; (rgba.width() as usize) * (rgba.height() as usize)];
+                        let bbox = BBox {
+                            x: 0,
+                            y: 0,
+                            width: rgba.width(),
+                            height: rgba.height(),
+                        };
+                        write_diagnostic_2x2(&rgba, &rgba, &err_map, bbox, &diag_path)?;
+                        variant_diagnostics.push(diag_path);
+                    }
+
+                    let (dom_telemetry, dom_findings) = if params.check_dom {
+                        if let Some(raw_dom) = parse_dom_probe_from_stdout(&dom_stdout) {
+                            for df in &raw_dom.defects {
+                                push_unique_rule(&mut variant_failed_rules, &df.rule_id);
+                            }
+                            let summary = DomTelemetrySummary {
+                                client_width: raw_dom.client_width,
+                                scroll_width: raw_dom.scroll_width,
+                                client_height: raw_dom.client_height,
+                                scroll_height: raw_dom.scroll_height,
+                                broken_images: raw_dom.broken_images,
+                                font_errors: raw_dom.font_errors,
+                                clipped_text_count: raw_dom.clipped_text_count,
+                                overlap_count: raw_dom.overlap_count,
+                                alignment_drift_count: raw_dom.alignment_drift_count,
+                            };
+                            (Some(summary), raw_dom.defects)
+                        } else {
+                            (None, Vec::new())
+                        }
+                    } else {
+                        (None, Vec::new())
+                    };
+
+                    let l10n = if run_l10n {
+                        let l10n_diag_dir = out_dir_ref.join(format!("l10n_{}", item.safe_var));
+                        let input = QuickL10nInput {
+                            image_path: item.png_path.clone(),
+                            target_lang: params.target_lang.clone(),
+                            source_lang: params.source_lang.clone(),
+                            expected_text: params.expected_text.clone(),
+                            roi: params.roi,
+                            border_inset_px: 2,
+                            enable_paddle_ocr: true,
+                            ..Default::default()
+                        };
+                        let rep = audit_image_l10n(&input, &l10n_diag_dir)?;
+                        for f in &rep.findings {
+                            if !f.passed {
+                                push_unique_rule(&mut variant_failed_rules, &f.rule_id);
+                            }
+                        }
+                        for d in &rep.diagnostics {
+                            variant_diagnostics.push(d.clone());
+                        }
+                        Some(rep)
+                    } else {
+                        None
+                    };
+
+                    let variant_passed = variant_failed_rules.is_empty();
+                    Ok(HtmlVariantResult {
+                        name: item.variant.name.clone(),
+                        width: item.variant.width,
+                        height: item.variant.height,
+                        color_scheme: item.variant.color_scheme.clone(),
+                        uri: item.uri,
+                        png_path: item.png_path,
+                        passed: variant_passed,
+                        blank_frame_passed,
+                        metrics,
+                        l10n,
+                        dom_telemetry,
+                        dom_findings,
+                        failed_rules: variant_failed_rules,
+                        diagnostics: variant_diagnostics,
+                    })
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().map_err(|_| {
+                    CliError::CommandFailed("parallel HTML capture worker thread panicked".into())
+                })?
+            })
+            .collect()
+    });
+
+    let mut captures = Vec::with_capacity(results.len());
+    let mut all_failed_rules = Vec::new();
+    let mut all_diagnostics = Vec::new();
+
+    for res in results {
+        let cap = res?;
+        for r in &cap.failed_rules {
+            push_unique_rule(&mut all_failed_rules, r);
+        }
+        all_diagnostics.extend(cap.diagnostics.iter().cloned());
+        captures.push(cap);
     }
 
     let passed = all_failed_rules.is_empty();
     let recommended_model = recommend_model_for_failed_rules(&all_failed_rules);
+    crate::verify::write_vision_autoqa_sidecar(
+        "capture-html",
+        "ui",
+        std::slice::from_ref(&params.html_path),
+        if passed { "PASS" } else { "FAIL" },
+        passed,
+        all_failed_rules.len(),
+        &all_failed_rules.join(", "),
+        all_diagnostics.first().map(PathBuf::as_path),
+        1,
+        1,
+        0.0,
+        false,
+        captures.len() as u64 * 1800,
+    );
 
     Ok(HtmlCaptureReport {
         passed,

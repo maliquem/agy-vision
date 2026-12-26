@@ -4,6 +4,7 @@ use crate::audit::{
     plan_l10n, promote_golden, run_batch, run_scene, setup_ocr,
 };
 use crate::ledger::QaLedger;
+use crate::verify::{MaxTokensMode, VerifyProfile, VerifyVisualParams, verify_visual};
 use crate::{AuditProfile, CliError, Result};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Write};
@@ -117,6 +118,33 @@ fn write_message<W: Write>(writer: &mut W, framing: Framing, payload: &Value) ->
 
 pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
     let all = vec![
+        json!({
+            "name": "av_verify_visual",
+            "description": "Flagship closed-loop visual QA entry point with BLAKE3 content caching, auto-profile detection (.png/.rqabuf/.html/manifest.json/dir), DOM+pixel+texture+typography rules, before/after diff, qa_ledger.redb loop FSM, single diag_summary.png, and ultra-lean JSON.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "targets": { "type": "array", "items": { "type": "string" } },
+                    "before_targets": { "type": "array", "items": { "type": "string" } },
+                    "profile": { "type": "string", "enum": ["auto", "ui", "game", "texture", "l10n", "full"] },
+                    "loop_id": { "type": "string" },
+                    "project_id": { "type": "string" },
+                    "max_iterations": { "type": "integer" },
+                    "out_dir": { "type": "string" },
+                    "max_tokens_mode": { "type": "string", "enum": ["compact", "verbose"] },
+                    "ledger_path": { "type": "string" },
+                    "color_scheme": { "type": "string", "enum": ["dark", "light", "both"] },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "query": { "type": "string" },
+                    "browser_bin": { "type": "string" },
+                    "target_lang": { "type": "string" },
+                    "expected_text": { "type": "string" },
+                    "verbose": { "type": "boolean" }
+                },
+                "required": ["targets"]
+            }
+        }),
         json!({
             "name": "av_suite_status",
             "description": "Revalidates binary BLAKE3 on disk and returns scene FSM states for a project from qa_ledger.redb.",
@@ -340,6 +368,7 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                     "source_lang": { "type": "string" },
                     "expected_text": { "type": "string" },
                     "roi": { "type": "array", "items": { "type": "integer" } },
+                    "check_dom": { "type": "boolean" },
                     "verbose": { "type": "boolean" }
                 },
                 "required": ["html_path"]
@@ -526,7 +555,8 @@ fn is_tool_enabled_for_profile(name: &str, profile: AuditProfile) -> bool {
         ),
         AuditProfile::Audio => !matches!(
             name,
-            "av_diff_golden"
+            "av_verify_visual"
+                | "av_diff_golden"
                 | "av_promote_golden"
                 | "av_check_l10n"
                 | "av_plan_l10n"
@@ -551,6 +581,86 @@ fn dispatch_tool(
     }
 
     match name {
+        "av_verify_visual" => {
+            let ledger = open_ledger(args, default_ledger)?;
+            let targets: Vec<PathBuf> = parse_required_string_array(args, "targets", false)?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+            let before_targets: Vec<PathBuf> = parse_opt_string_array(args, "before_targets")?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+            let profile = match opt_str(args, "profile").map(|s| s.to_ascii_lowercase()).as_deref() {
+                None | Some("auto") => VerifyProfile::Auto,
+                Some("ui") => VerifyProfile::Ui,
+                Some("game") => VerifyProfile::Game,
+                Some("texture") => VerifyProfile::Texture,
+                Some("l10n") => VerifyProfile::L10n,
+                Some("full") => VerifyProfile::Full,
+                Some(other) => {
+                    return Err(CliError::InvalidArgument(format!(
+                        "invalid av_verify_visual profile '{other}'"
+                    )));
+                }
+            };
+            let max_tokens_mode = match opt_str(args, "max_tokens_mode")
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                None | Some("compact") => MaxTokensMode::Compact,
+                Some("verbose") => MaxTokensMode::Verbose,
+                Some(other) => {
+                    return Err(CliError::InvalidArgument(format!(
+                        "invalid max_tokens_mode '{other}' (expected 'compact' or 'verbose')"
+                    )));
+                }
+            };
+            let defaults = VerifyVisualParams::default();
+            let params = VerifyVisualParams {
+                targets,
+                before_targets,
+                profile,
+                loop_id: opt_str(args, "loop_id").map(ToString::to_string),
+                project_id: opt_str(args, "project_id").map(ToString::to_string),
+                max_iterations: args
+                    .get("max_iterations")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(defaults.max_iterations),
+                out_dir: opt_str(args, "out_dir").map(PathBuf::from),
+                max_tokens_mode,
+                ledger_path: opt_str(args, "ledger_path").map(PathBuf::from),
+                color_scheme: opt_str(args, "color_scheme")
+                    .map(ToString::to_string)
+                    .unwrap_or(defaults.color_scheme),
+                width: args
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(defaults.width),
+                height: args
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(defaults.height),
+                query: opt_str(args, "query").map(ToString::to_string),
+                browser_bin: opt_str(args, "browser_bin").map(PathBuf::from),
+                target_lang: opt_str(args, "target_lang").map(ToString::to_string),
+                expected_text: opt_str(args, "expected_text").map(ToString::to_string),
+            };
+            let report = verify_visual(Some(&ledger), &params)?;
+            let verbose = args.get("verbose").and_then(Value::as_bool).unwrap_or(false)
+                || max_tokens_mode == MaxTokensMode::Verbose;
+            if verbose {
+                Ok(serde_json::to_value(report)?)
+            } else {
+                Ok(json!({
+                    "__av_compact": report.to_compact_json(),
+                    "__av_full": serde_json::to_value(report)?
+                }))
+            }
+        }
         "av_suite_status" => {
             let ledger = open_ledger(args, default_ledger)?;
             let project_id = req_str(args, "project_id")?;
@@ -774,6 +884,10 @@ fn dispatch_tool(
                 source_lang: opt_str(args, "source_lang").map(ToString::to_string),
                 expected_text: opt_str(args, "expected_text").map(ToString::to_string),
                 roi: parse_opt_roi(args)?,
+                check_dom: args
+                    .get("check_dom")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(defaults.check_dom),
             };
             let report = capture_html(&params)?;
             Ok(serde_json::to_value(report)?)
@@ -894,7 +1008,14 @@ fn handle_request(
             let verbose = args.get("verbose").and_then(Value::as_bool).unwrap_or(false);
             match dispatch_tool(name, &args, profile, default_ledger) {
                 Ok(val) => {
-                    let text_val = compact_tool_text_payload(&val, verbose);
+                    let (structured, text_val) = if let (Some(compact), Some(full)) =
+                        (val.get("__av_compact"), val.get("__av_full"))
+                    {
+                        (full.clone(), compact.clone())
+                    } else {
+                        let tv = compact_tool_text_payload(&val, verbose);
+                        (val, tv)
+                    };
                     let text = if verbose {
                         serde_json::to_string_pretty(&text_val).unwrap_or_default()
                     } else {
@@ -908,7 +1029,7 @@ fn handle_request(
                                 "type": "text",
                                 "text": text
                             }],
-                            "structuredContent": val,
+                            "structuredContent": structured,
                             "isError": false
                         }
                     }))

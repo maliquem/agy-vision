@@ -10,6 +10,10 @@ const SCENE_TABLE: TableDefinition<(&str, &str, &str), &[u8]> =
     TableDefinition::new("scene_records");
 const PROJECT_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("project_meta");
 const GOLDEN_TABLE: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("golden_records");
+const AUDIT_CACHE_TABLE: TableDefinition<(&str, &str), &[u8]> =
+    TableDefinition::new("audit_cache");
+const VISUAL_LOOPS_TABLE: TableDefinition<(&str, &str), &[u8]> =
+    TableDefinition::new("visual_loops");
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +80,91 @@ pub struct SuiteStatus {
     pub ready_for_gallery: bool,
     pub blocking_scenes: Vec<String>,
     pub scenes: Vec<SceneRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedTargetDefect {
+    pub rule_id: String,
+    pub category: String,
+    pub severity: String,
+    pub bbox: Option<[u32; 4]>,
+    pub metric: f64,
+    pub threshold: f64,
+    pub fix_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedAuditSummary {
+    pub schema_version: u32,
+    pub content_blake3: String,
+    pub profile_version: String,
+    pub width: u32,
+    pub height: u32,
+    pub passed: bool,
+    pub rules_run: usize,
+    pub defects: Vec<CachedTargetDefect>,
+    pub cached_at_epoch_s: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LoopVerdict {
+    Pass,
+    FixAndRetry,
+    StagnatedEscalate,
+}
+
+impl LoopVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::FixAndRetry => "FIX_AND_RETRY",
+            Self::StagnatedEscalate => "STAGNATED_ESCALATE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopProgressDelta {
+    pub resolved_count: usize,
+    pub new_count: usize,
+    pub persisting_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualLoopRecord {
+    pub project_id: String,
+    pub loop_id: String,
+    pub iteration: u32,
+    pub max_iterations: u32,
+    pub last_verdict: LoopVerdict,
+    pub prev_fingerprints: Vec<String>,
+    pub stagnation_streak: u32,
+    pub updated_at_epoch_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualLoopOutcome {
+    pub iteration: u32,
+    pub max_iterations: u32,
+    pub verdict: LoopVerdict,
+    pub delta: LoopProgressDelta,
+    pub stagnation_streak: u32,
+}
+
+/// Computes a quantized defect fingerprint (`rule_id` + 8px quantized bbox) for closed-loop
+/// progress and stagnation tracking across fix iterations.
+pub fn defect_fingerprint(rule_id: &str, target_key: &str, bbox: Option<[u32; 4]>) -> String {
+    match bbox {
+        Some([x, y, w, h]) => format!(
+            "{rule_id}:{target_key}:{},{},{},{}",
+            x / 8,
+            y / 8,
+            w.div_ceil(8),
+            h.div_ceil(8)
+        ),
+        None => format!("{rule_id}:{target_key}:none"),
+    }
 }
 
 fn now_epoch_s() -> u64 {
@@ -192,6 +281,8 @@ impl QaLedger {
             let _ = write_txn.open_table(SCENE_TABLE)?;
             let _ = write_txn.open_table(PROJECT_META_TABLE)?;
             let _ = write_txn.open_table(GOLDEN_TABLE)?;
+            let _ = write_txn.open_table(AUDIT_CACHE_TABLE)?;
+            let _ = write_txn.open_table(VISUAL_LOOPS_TABLE)?;
         }
         write_txn.commit()?;
         Ok(Self { db })
@@ -557,5 +648,155 @@ impl QaLedger {
             ))
         })?;
         Ok(postcard::from_bytes(guard.value())?)
+    }
+
+    pub fn get_cached_audit(
+        &self,
+        content_blake3: &str,
+        profile_version: &str,
+    ) -> Result<Option<CachedAuditSummary>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(AUDIT_CACHE_TABLE)?;
+        match table.get((content_blake3, profile_version))? {
+            Some(guard) => Ok(Some(postcard::from_bytes(guard.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn put_cached_audit(&self, summary: &CachedAuditSummary) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(AUDIT_CACHE_TABLE)?;
+            let bytes = postcard::to_stdvec(summary)?;
+            table.insert(
+                (
+                    summary.content_blake3.as_str(),
+                    summary.profile_version.as_str(),
+                ),
+                bytes.as_slice(),
+            )?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    pub fn get_visual_loop(
+        &self,
+        project_id: &str,
+        loop_id: &str,
+    ) -> Result<Option<VisualLoopRecord>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(VISUAL_LOOPS_TABLE)?;
+        match table.get((project_id, loop_id))? {
+            Some(guard) => Ok(Some(postcard::from_bytes(guard.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn reset_visual_loop(&self, project_id: &str, loop_id: &str) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(VISUAL_LOOPS_TABLE)?;
+            let _ = table.remove((project_id, loop_id))?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Advances the closed-loop Visual QA state machine for `(project_id, loop_id)`.
+    /// Tracks iteration (`1..=max_iterations`), resolved/new/persisting defect deltas, and
+    /// triggers `STAGNATED_ESCALATE` if the exact same defect fingerprints repeat twice with no
+    /// reduction or when `max_iterations` is exhausted with defects still present.
+    pub fn advance_visual_loop(
+        &self,
+        project_id: &str,
+        loop_id: &str,
+        max_iterations: u32,
+        current_fingerprints: &[String],
+    ) -> Result<VisualLoopOutcome> {
+        let max_iters = max_iterations.max(1);
+        let curr_set: BTreeSet<String> = current_fingerprints.iter().cloned().collect();
+        let curr_sorted: Vec<String> = curr_set.iter().cloned().collect();
+
+        let write_txn = self.db.begin_write()?;
+        let outcome: VisualLoopOutcome;
+        {
+            let mut table = write_txn.open_table(VISUAL_LOOPS_TABLE)?;
+            let prev_opt: Option<VisualLoopRecord> = match table.get((project_id, loop_id))? {
+                Some(guard) => Some(postcard::from_bytes(guard.value())?),
+                None => None,
+            };
+
+            let (iteration, prev_set, prev_sorted, prev_streak) = match prev_opt {
+                Some(prev) if prev.last_verdict != LoopVerdict::Pass => {
+                    let ps: BTreeSet<String> = prev.prev_fingerprints.iter().cloned().collect();
+                    (
+                        prev.iteration.saturating_add(1),
+                        ps,
+                        prev.prev_fingerprints,
+                        prev.stagnation_streak,
+                    )
+                }
+                _ => (1, BTreeSet::new(), Vec::new(), 0),
+            };
+
+            let delta = if iteration == 1 {
+                LoopProgressDelta {
+                    resolved_count: 0,
+                    new_count: curr_set.len(),
+                    persisting_count: 0,
+                }
+            } else {
+                let resolved_count = prev_set.difference(&curr_set).count();
+                let new_count = curr_set.difference(&prev_set).count();
+                let persisting_count = curr_set.intersection(&prev_set).count();
+                LoopProgressDelta {
+                    resolved_count,
+                    new_count,
+                    persisting_count,
+                }
+            };
+
+            let (verdict, stagnation_streak) = if curr_set.is_empty() {
+                (LoopVerdict::Pass, 0)
+            } else {
+                let exact_repeat = iteration > 1
+                    && delta.resolved_count == 0
+                    && curr_sorted == prev_sorted;
+                let streak = if exact_repeat {
+                    prev_streak.saturating_add(1)
+                } else {
+                    0
+                };
+                if streak >= 2 || iteration >= max_iters {
+                    (LoopVerdict::StagnatedEscalate, streak)
+                } else {
+                    (LoopVerdict::FixAndRetry, streak)
+                }
+            };
+
+            let rec = VisualLoopRecord {
+                project_id: project_id.to_string(),
+                loop_id: loop_id.to_string(),
+                iteration,
+                max_iterations: max_iters,
+                last_verdict: verdict,
+                prev_fingerprints: curr_sorted,
+                stagnation_streak,
+                updated_at_epoch_s: now_epoch_s(),
+            };
+            let bytes = postcard::to_stdvec(&rec)?;
+            table.insert((project_id, loop_id), bytes.as_slice())?;
+
+            outcome = VisualLoopOutcome {
+                iteration,
+                max_iterations: max_iters,
+                verdict,
+                delta,
+                stagnation_streak,
+            };
+        }
+        write_txn.commit()?;
+        Ok(outcome)
     }
 }

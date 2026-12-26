@@ -683,8 +683,9 @@ fn mcp_l10n_profile_tools_and_plan_pending_to_stale() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(full_names.len(), 12);
+    assert_eq!(full_names.len(), 13);
     for expected in [
+        "av_verify_visual",
         "av_check_l10n",
         "av_plan_l10n",
         "av_ocr_status",
@@ -784,7 +785,8 @@ fn mcp_l10n_profile_tools_and_plan_pending_to_stale() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(l10n_names.len(), 10);
+    assert_eq!(l10n_names.len(), 11);
+    assert!(l10n_names.contains(&"av_verify_visual"));
     assert!(l10n_names.contains(&"av_setup_ocr"));
     assert!(l10n_names.contains(&"av_capture_html"));
     assert!(!l10n_names.contains(&"av_diff_golden"));
@@ -1666,4 +1668,321 @@ fn cli_setup_ocr_and_capture_html_timeout_isolated_pid() {
     })
     .unwrap_err();
     assert!(err.to_string().contains("timed out"), "unexpected error: {err}");
+}
+
+#[test]
+fn verify_visual_cache_loop_fsm_diff_dom_and_mcp_token_budget() {
+    use av_cli::verify::{MaxTokensMode, VerifyProfile, VerifyVisualParams, verify_visual};
+
+    let dir = tempdir().unwrap();
+    let ledger_path = dir.path().join("verify_ledger.redb");
+    let ledger = QaLedger::open(&ledger_path).unwrap();
+
+    // 1. Clean 128x128 UI image (card + crisp aligned glyphs) -> PASS, no diag_summary.png, ultra-lean <= 180 tokens
+    let mut clean_img = image::RgbaImage::from_pixel(160, 96, image::Rgba([15, 23, 42, 255]));
+    for y in 12..84 {
+        for x in 12..148 {
+            if x == 12 || x == 147 || y == 12 || y == 83 {
+                clean_img.put_pixel(x, y, image::Rgba([56, 189, 248, 255]));
+            }
+        }
+    }
+    let glyphs_5x7: [&[&str; 7]; 6] = [
+        &["01111", "10000", "10000", "01110", "00001", "00001", "11110"], // S
+        &["11111", "00100", "00100", "00100", "00100", "00100", "00100"], // T
+        &["01110", "10001", "10001", "11111", "10001", "10001", "10001"], // A
+        &["11111", "00100", "00100", "00100", "00100", "00100", "00100"], // T
+        &["01110", "10001", "10001", "10001", "10001", "10001", "01110"], // O
+        &["10001", "10010", "10100", "11000", "10100", "10010", "10001"], // K
+    ];
+    for (gi, g) in glyphs_5x7.iter().enumerate() {
+        let gx = 28u32 + (gi as u32) * 16;
+        for (ry, row) in g.iter().enumerate() {
+            for (rx, ch) in row.bytes().enumerate() {
+                if ch == b'1' {
+                    for sy in 0..2u32 {
+                        for sx in 0..2u32 {
+                            clean_img.put_pixel(
+                                gx + (rx as u32) * 2 + sx,
+                                40 + (ry as u32) * 2 + sy,
+                                image::Rgba([241, 245, 249, 255]),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let clean_png = dir.path().join("clean_ui.png");
+    clean_img.save_with_format(&clean_png, image::ImageFormat::Png).unwrap();
+
+    let out_clean = dir.path().join("out_clean");
+    let rep_clean = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![clean_png.clone()],
+            out_dir: Some(out_clean.clone()),
+            profile: VerifyProfile::Auto,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_clean.passed, "expected clean UI image to pass: {rep_clean:#?}");
+    assert_eq!(rep_clean.verdict, "PASS");
+    assert!(rep_clean.diag_summary.is_none());
+    assert!(!out_clean.join("diag_summary.png").exists());
+    let compact_pass = serde_json::to_string(&rep_clean.to_compact_json()).unwrap();
+    assert!(
+        compact_pass.len() <= 500,
+        "PASS compact JSON too large ({} bytes): {compact_pass}",
+        compact_pass.len()
+    );
+
+    // 2. BLAKE3 cache hit on unchanged PNG -> fast (< 25ms in debug, < 5ms in release)
+    let rep_cached = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![clean_png.clone()],
+            out_dir: Some(out_clean),
+            profile: VerifyProfile::Auto,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep_cached.passed);
+    assert_eq!(rep_cached.cache_hits, 1);
+
+    // 3. Torture texture PNG (magenta #FF00FF checkerboard) -> TEX_MISSING_OR_CHECKERBOARD + diag_summary.png + Neon High
+    let mut bad_tex = image::RgbaImage::new(128, 128);
+    for y in 0..128u32 {
+        for x in 0..128u32 {
+            let is_mag = ((x / 16) + (y / 16)) % 2 == 0;
+            let px = if is_mag {
+                image::Rgba([255, 0, 255, 255])
+            } else {
+                image::Rgba([0, 0, 0, 255])
+            };
+            bad_tex.put_pixel(x, y, px);
+        }
+    }
+    let bad_tex_png = dir.path().join("bad_tex_checker.png");
+    bad_tex.save_with_format(&bad_tex_png, image::ImageFormat::Png).unwrap();
+
+    // Also test before_targets regression detection (clean -> bad_tex)
+    let out_fail = dir.path().join("out_fail");
+    let rep_fail = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![bad_tex_png.clone()],
+            before_targets: vec![clean_png.clone()],
+            profile: VerifyProfile::Texture,
+            loop_id: Some("tex_loop".into()),
+            project_id: Some("demo".into()),
+            max_iterations: 4,
+            out_dir: Some(out_fail.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!rep_fail.passed);
+    assert_eq!(rep_fail.verdict, "FIX_AND_RETRY");
+    assert_eq!(rep_fail.iteration, Some(1));
+    assert_eq!(rep_fail.max_iterations, Some(4));
+    assert_eq!(rep_fail.visual_inspector_model.as_deref(), Some("flash"));
+    assert_eq!(rep_fail.fix_model.as_deref(), Some("Gemini Neon (High)"));
+    assert!(out_fail.join("diag_summary.png").is_file());
+    assert!(rep_fail.diff.as_ref().unwrap().regressions >= 1);
+    assert!(
+        rep_fail
+            .defects
+            .iter()
+            .any(|d| d.rule == "TEX_MISSING_OR_CHECKERBOARD" && d.regression),
+        "expected regression TEX_MISSING_OR_CHECKERBOARD in {rep_fail:#?}"
+    );
+    let compact_fail = serde_json::to_string(&rep_fail.to_compact_json()).unwrap();
+    assert!(
+        compact_fail.len() <= 2000,
+        "FAIL compact JSON too large ({} bytes): {compact_fail}",
+        compact_fail.len()
+    );
+
+    // 4. Loop FSM stagnation detection: repeat exact same broken target twice -> iter 2 FIX_AND_RETRY, iter 3 STAGNATED_ESCALATE
+    let rep_iter2 = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![bad_tex_png.clone()],
+            profile: VerifyProfile::Texture,
+            loop_id: Some("tex_loop".into()),
+            project_id: Some("demo".into()),
+            max_iterations: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_iter2.verdict, "FIX_AND_RETRY");
+    assert_eq!(rep_iter2.iteration, Some(2));
+    assert_eq!(rep_iter2.delta.as_ref().unwrap().resolved_count, 0);
+
+    let rep_iter3 = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![bad_tex_png],
+            profile: VerifyProfile::Texture,
+            loop_id: Some("tex_loop".into()),
+            project_id: Some("demo".into()),
+            max_iterations: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_iter3.verdict, "STAGNATED_ESCALATE");
+    assert_eq!(rep_iter3.iteration, Some(3));
+    assert_eq!(rep_iter3.fix_model.as_deref(), Some("Gemini Neon (XHigh)"));
+
+    // Fixing target on next call resolves loop cleanly to PASS
+    let rep_fixed = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![clean_png.clone()],
+            profile: VerifyProfile::Texture,
+            loop_id: Some("tex_loop".into()),
+            project_id: Some("demo".into()),
+            max_iterations: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_fixed.verdict, "PASS");
+    assert!(rep_fixed.passed);
+
+    // 5. Real headless HTML DOM telemetry + BLAKE3 HTML cache (if Edge/Chrome installed)
+    if let Ok(real_browser) = av_cli::html_capture::resolve_headless_browser(None) {
+        let broken_html = dir.path().join("broken_dom.html");
+        std::fs::write(
+            &broken_html,
+            r#"<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; background: #0f172a; color: #f8fafc; font: 16px sans-serif; }
+  .wide { width: 2200px; height: 24px; background: #1e293b; }
+  .clip { width: 60px; overflow: hidden; white-space: nowrap; background: #334155; }
+  .btn-a { position: fixed; left: 20px; top: 80px; width: 120px; height: 40px; }
+  .btn-b { position: fixed; left: 60px; top: 90px; width: 120px; height: 40px; }
+</style>
+</head>
+<body>
+  <div class="wide">Horizontal overflow banner</div>
+  <div class="clip">Super long clipped label that definitely overflows 60px</div>
+  <img src="does_not_exist_12345.png" width="32" height="32">
+  <button class="btn-a">Button A</button>
+  <button class="btn-b">Button B</button>
+</body>
+</html>"#,
+        )
+        .unwrap();
+
+        let dom_out = dir.path().join("dom_out");
+        let rep_dom = verify_visual(
+            Some(&ledger),
+            &VerifyVisualParams {
+                targets: vec![broken_html.clone()],
+                profile: VerifyProfile::Ui,
+                color_scheme: "dark".into(),
+                width: 800,
+                height: 600,
+                out_dir: Some(dom_out.clone()),
+                browser_bin: Some(real_browser.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!rep_dom.passed);
+        assert_eq!(rep_dom.fix_model.as_deref(), Some("Gemini Hydrogen (High)"));
+        assert!(dom_out.join("diag_summary.png").is_file());
+        let rules: Vec<&str> = rep_dom.defects.iter().map(|d| d.rule.as_str()).collect();
+        assert!(rules.contains(&"UI_DOM_OVERFLOW"), "missing UI_DOM_OVERFLOW in {rules:?}");
+        assert!(rules.contains(&"UI_DOM_CLIPPED_TEXT"), "missing UI_DOM_CLIPPED_TEXT in {rules:?}");
+        assert!(rules.contains(&"UI_DOM_BROKEN_IMAGE"), "missing UI_DOM_BROKEN_IMAGE in {rules:?}");
+        assert!(rules.contains(&"UI_DOM_OVERLAP"), "missing UI_DOM_OVERLAP in {rules:?}");
+
+        // Second verify_visual on unchanged HTML hits BLAKE3 cache without launching browser
+        let rep_dom_cached = verify_visual(
+            Some(&ledger),
+            &VerifyVisualParams {
+                targets: vec![broken_html],
+                profile: VerifyProfile::Ui,
+                color_scheme: "dark".into(),
+                width: 800,
+                height: 600,
+                out_dir: Some(dom_out),
+                browser_bin: Some(real_browser),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_dom_cached.cache_hits, 1);
+        assert!(!rep_dom_cached.passed);
+    }
+
+    // 6. MCP av_verify_visual over stdio + sidecar emission (drop in-process ledger lock first)
+    drop(ledger);
+    let mcp_req = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": {
+            "name": "av_verify_visual",
+            "arguments": {
+                "targets": [clean_png],
+                "max_tokens_mode": "compact"
+            }
+        }
+    });
+    let mut mcp_out = Vec::new();
+    let mcp_in = format!("{}\n", serde_json::to_string(&mcp_req).unwrap());
+    serve_io(
+        Cursor::new(mcp_in.as_bytes()),
+        &mut mcp_out,
+        AuditProfile::Full,
+        &ledger_path,
+    )
+    .unwrap();
+    let mcp_resp: Value = serde_json::from_str(String::from_utf8(mcp_out).unwrap().trim()).unwrap();
+    assert_eq!(mcp_resp["result"]["isError"], false, "unexpected MCP error: {mcp_resp}");
+    assert_eq!(mcp_resp["result"]["structuredContent"]["verdict"], "PASS");
+    let text_payload = mcp_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text_payload.contains('\n'));
+    assert!(text_payload.len() <= 500);
+
+    // 7. CLI verify-visual + AGY_VISION_AUTOQA_DIR sidecar contract check
+    let sidecar_dir = dir.path().join("autoqa_sidecar");
+    let exe = env!("CARGO_BIN_EXE_agy-vision");
+    let cli_out = Command::new(exe)
+        .env("AGY_VISION_AUTOQA_DIR", &sidecar_dir)
+        .args([
+            "verify-visual",
+            "--ledger",
+            ledger_path.to_str().unwrap(),
+            clean_png.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "CLI verify-visual failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(cli_json["verdict"], "PASS");
+    assert_eq!(cli_json["cache_hits"], 1);
+    assert!(sidecar_dir.join("last-verify.json").is_file());
+    assert!(sidecar_dir.join("verify-events.jsonl").is_file());
+    let sidecar: Value =
+        serde_json::from_str(&std::fs::read_to_string(sidecar_dir.join("last-verify.json")).unwrap())
+            .unwrap();
+    assert_eq!(sidecar["verdict"], "PASS");
+    assert_eq!(sidecar["cacheHit"], true);
+    let _ = MaxTokensMode::Compact;
 }

@@ -6,6 +6,11 @@ pub use crate::html_capture::{
     HtmlViewportVariant, capture_html, resolve_headless_browser,
 };
 pub use crate::ocr_setup::{OcrFileStatus, SetupOcrParams, SetupOcrReport, setup_ocr};
+pub use crate::verify::{
+    BeforeAfterDiffSummary, CompactDefect, MaxTokensMode, VerifyProfile, VerifyVisualParams,
+    VerifyVisualReport, verify_visual, verify_visual_json,
+};
+use crate::verify::write_vision_autoqa_sidecar;
 use av_audio::{AudioAuditReport, audit_manifest_audio};
 use av_format::{
     DumpManifest, MmapRqaBuffer, RqaSemantic, hash_file_blake3, resolve_binary_blake3,
@@ -52,6 +57,25 @@ pub fn recommend_model_for_failed_rules(failed_rules: &[String]) -> ModelRouting
             subagent_model: "Gemini Neon (XHigh)".into(),
             tier: "T3_CRITICAL_SYSTEMS".into(),
             reason: "Deterministic GPU/Vulkan/SPU2 rule failed; escalate root-cause fix to Neon XHigh.".into(),
+        };
+    }
+    if failed_rules.iter().any(|r| r.starts_with("TEX_")) {
+        return ModelRoutingHint {
+            model_id: "gemini-4-neon-high".into(),
+            subagent_model: "Gemini Neon (High)".into(),
+            tier: "T2_TEXTURE_SHADER".into(),
+            reason: "Deterministic texture/alpha/seam/banding rule failed; fix texture or shader pipeline with Neon High.".into(),
+        };
+    }
+    if failed_rules
+        .iter()
+        .any(|r| r.starts_with("UI_") || r.starts_with("FONT_"))
+    {
+        return ModelRoutingHint {
+            model_id: "gemini-4-hydrogen-high".into(),
+            subagent_model: "Gemini Hydrogen (High)".into(),
+            tier: "T1_UI_LAYOUT".into(),
+            reason: "Deterministic UI layout/typography/contrast rule failed; fix CSS/UI/font with Hydrogen High.".into(),
         };
     }
     let has_text_rewrite_l10n = failed_rules.iter().any(|r| {
@@ -140,6 +164,7 @@ pub fn check_dump(
     diag_out_dir: Option<&Path>,
     profile: AuditProfile,
 ) -> Result<DumpAuditReport> {
+    let t0 = Instant::now();
     let manifest_path = resolve_manifest_path(manifest_or_dir);
     let base_dir = manifest_path
         .parent()
@@ -209,6 +234,23 @@ pub fn check_dump(
 
     let passed = failed_rules.is_empty();
     let recommended_model = recommend_model_for_failed_rules(&failed_rules);
+    let summary_str = failed_rules.join(", ");
+    let diag_first = diagnostics.first().map(PathBuf::as_path);
+    write_vision_autoqa_sidecar(
+        "check-dump",
+        &format!("{profile:?}").to_ascii_lowercase(),
+        std::slice::from_ref(&manifest_path),
+        if passed { "PASS" } else { "FAIL" },
+        passed,
+        failed_rules.len(),
+        &summary_str,
+        diag_first,
+        1,
+        1,
+        t0.elapsed().as_secs_f64() * 1000.0,
+        false,
+        1200,
+    );
 
     Ok(DumpAuditReport {
         project_id: manifest.project_id,
@@ -460,9 +502,39 @@ pub fn check_l10n_json(params: &CheckL10nParams) -> Result<(bool, serde_json::Va
         ));
     }
 
+    let t0 = Instant::now();
     let rep = check_l10n(params)?;
     let passed = rep.passed;
     let hint = recommend_model_for_l10n_report(&rep);
+    let failed_summary: String = rep
+        .findings
+        .iter()
+        .filter(|f| !f.passed)
+        .map(|f| f.rule_id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let failed_cnt = rep.findings.iter().filter(|f| !f.passed).count();
+    let targets: Vec<PathBuf> = params
+        .image_path
+        .iter()
+        .chain(params.manifest_path.iter())
+        .cloned()
+        .collect();
+    write_vision_autoqa_sidecar(
+        "check-l10n",
+        "l10n",
+        &targets,
+        if passed { "PASS" } else { "FAIL" },
+        passed,
+        failed_cnt,
+        &failed_summary,
+        rep.diagnostics.first().map(PathBuf::as_path),
+        1,
+        1,
+        t0.elapsed().as_secs_f64() * 1000.0,
+        false,
+        1500,
+    );
     let mut val = serde_json::to_value(rep)?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert("recommended_model".into(), serde_json::to_value(hint)?);

@@ -4,6 +4,7 @@ use av_cli::audit::{
     run_scene, setup_ocr,
 };
 use av_cli::ledger::QaLedger;
+use av_cli::verify::{MaxTokensMode, VerifyProfile, VerifyVisualParams, verify_visual};
 use av_cli::{AuditProfile, CliError, Result, mcp};
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
@@ -18,6 +19,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Flagship closed-loop visual QA entry point (PNG/RQABUF/HTML/manifest/dir + BLAKE3 cache)
+    VerifyVisual(Box<VerifyVisualArgs>),
     /// Stateless check of a single dump manifest (video + audio)
     CheckDump {
         #[arg(long)]
@@ -173,6 +176,44 @@ enum Commands {
 }
 
 #[derive(Debug, Args)]
+struct VerifyVisualArgs {
+    #[arg(long = "target", short = 't')]
+    target_flags: Vec<PathBuf>,
+    #[arg(value_name = "TARGETS")]
+    positional_targets: Vec<PathBuf>,
+    #[arg(long = "before")]
+    before_targets: Vec<PathBuf>,
+    #[arg(long, value_enum, default_value_t = VerifyProfile::Auto)]
+    profile: VerifyProfile,
+    #[arg(long)]
+    loop_id: Option<String>,
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long, default_value_t = 4)]
+    max_iterations: u32,
+    #[arg(long, default_value = "qa_ledger.redb")]
+    ledger: PathBuf,
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t = MaxTokensMode::Compact)]
+    max_tokens_mode: MaxTokensMode,
+    #[arg(long, default_value = "both")]
+    color_scheme: String,
+    #[arg(long, default_value_t = 1440)]
+    width: u32,
+    #[arg(long, default_value_t = 900)]
+    height: u32,
+    #[arg(long)]
+    query: Option<String>,
+    #[arg(long)]
+    browser_bin: Option<PathBuf>,
+    #[arg(long)]
+    target_lang: Option<String>,
+    #[arg(long)]
+    expected_text: Option<String>,
+}
+
+#[derive(Debug, Args)]
 struct CheckL10nArgs {
     #[arg(long)]
     manifest: Option<PathBuf>,
@@ -258,11 +299,44 @@ struct CaptureHtmlArgs {
     expected_text: Option<String>,
     #[arg(long, value_delimiter = ',', num_args = 1..=4)]
     roi: Option<Vec<u32>>,
+    #[arg(long)]
+    no_dom: bool,
 }
 
 fn run() -> Result<bool> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::VerifyVisual(args) => {
+            let a = *args;
+            let mut targets = a.target_flags;
+            targets.extend(a.positional_targets);
+            let db = QaLedger::open(&a.ledger)?;
+            let params = VerifyVisualParams {
+                targets,
+                before_targets: a.before_targets,
+                profile: a.profile,
+                loop_id: a.loop_id,
+                project_id: a.project,
+                max_iterations: a.max_iterations,
+                out_dir: a.out_dir,
+                max_tokens_mode: a.max_tokens_mode,
+                ledger_path: Some(a.ledger),
+                color_scheme: a.color_scheme,
+                width: a.width,
+                height: a.height,
+                query: a.query,
+                browser_bin: a.browser_bin,
+                target_lang: a.target_lang,
+                expected_text: a.expected_text,
+            };
+            let report = verify_visual(Some(&db), &params)?;
+            if a.max_tokens_mode == MaxTokensMode::Verbose {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", serde_json::to_string(&report.to_compact_json())?);
+            }
+            Ok(report.passed)
+        }
         Commands::CheckDump {
             manifest,
             out_dir,
@@ -508,6 +582,7 @@ fn run() -> Result<bool> {
                 source_lang: a.source_lang,
                 expected_text: a.expected_text,
                 roi: parsed_roi,
+                check_dom: !a.no_dom,
             })?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(report.passed)
