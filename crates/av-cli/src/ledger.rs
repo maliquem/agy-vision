@@ -14,6 +14,10 @@ const AUDIT_CACHE_TABLE: TableDefinition<(&str, &str), &[u8]> =
     TableDefinition::new("audit_cache");
 const VISUAL_LOOPS_TABLE: TableDefinition<(&str, &str), &[u8]> =
     TableDefinition::new("visual_loops");
+const SCENE_PIXEL_PASS_TABLE: TableDefinition<(&str, &str, &str), &[u8]> =
+    TableDefinition::new("scene_pixel_pass");
+
+pub const SCENE_PIXEL_PASS_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,6 +145,44 @@ pub struct VisualLoopRecord {
     pub prev_fingerprints: Vec<String>,
     pub stagnation_streak: u32,
     pub updated_at_epoch_s: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenePixelPassRecord {
+    pub schema_version: u32,
+    pub project_id: String,
+    pub scene_id: String,
+    pub profile: String,
+    pub target_lang: Option<String>,
+    pub config_blake3: String,
+    pub final_buffer_blake3: String,
+    pub source_binary_blake3: String,
+    pub passed_at_epoch_s: u64,
+}
+
+/// Atomic `SCENE_PIXEL_PASS_TABLE` mutation applied inside the same `redb` write transaction
+/// as `record_scene_result_with_pixel_pass`.
+#[derive(Debug, Clone)]
+pub enum ScenePixelPassUpdate {
+    None,
+    Put(ScenePixelPassRecord),
+    Clear {
+        profile: String,
+        target_lang: Option<String>,
+    },
+}
+
+/// Builds the deterministic sub-key for `SCENE_PIXEL_PASS_TABLE` combining schema version,
+/// profile, and target language (`v2:<prof>:<lang>`). `config_blake3` is stored inside the
+/// value and compared on lookup so config/aux/L10N edits overwrite cleanly instead of appending
+/// orphan rows.
+pub fn scene_pixel_pass_key(profile: &str, target_lang: Option<&str>) -> String {
+    let prof = profile.trim().to_ascii_lowercase();
+    let lang = target_lang
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    format!("v{SCENE_PIXEL_PASS_SCHEMA_VERSION}:{prof}:{lang}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,6 +325,7 @@ impl QaLedger {
             let _ = write_txn.open_table(GOLDEN_TABLE)?;
             let _ = write_txn.open_table(AUDIT_CACHE_TABLE)?;
             let _ = write_txn.open_table(VISUAL_LOOPS_TABLE)?;
+            let _ = write_txn.open_table(SCENE_PIXEL_PASS_TABLE)?;
         }
         write_txn.commit()?;
         Ok(Self { db })
@@ -384,6 +427,37 @@ impl QaLedger {
         failed_rules: Vec<String>,
         diagnostics: Vec<String>,
     ) -> Result<SceneRecord> {
+        self.record_scene_result_with_pixel_pass(
+            project_id,
+            binary_blake3,
+            binary_path,
+            scene_id,
+            passed,
+            manifest_path,
+            summary,
+            failed_rules,
+            diagnostics,
+            ScenePixelPassUpdate::None,
+        )
+    }
+
+    /// Atomically records the execution outcome in `SCENE_TABLE` / `PROJECT_META_TABLE` and
+    /// applies an optional `SCENE_PIXEL_PASS_TABLE` put/clear inside one single `redb` write
+    /// transaction (eliminating double fsync and crash-induced cache/ledger desync).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_scene_result_with_pixel_pass(
+        &self,
+        project_id: &str,
+        binary_blake3: &str,
+        binary_path: Option<&str>,
+        scene_id: &str,
+        passed: bool,
+        manifest_path: Option<&str>,
+        summary: String,
+        failed_rules: Vec<String>,
+        diagnostics: Vec<String>,
+        pixel_pass_update: ScenePixelPassUpdate,
+    ) -> Result<SceneRecord> {
         let rec = SceneRecord {
             project_id: project_id.to_string(),
             binary_blake3: binary_blake3.to_string(),
@@ -404,6 +478,7 @@ impl QaLedger {
         {
             let mut meta_table = write_txn.open_table(PROJECT_META_TABLE)?;
             let mut scene_table = write_txn.open_table(SCENE_TABLE)?;
+            let mut pixel_table = write_txn.open_table(SCENE_PIXEL_PASS_TABLE)?;
             let (mut meta, _) = sync_project_binary_in_txn(
                 &mut meta_table,
                 &mut scene_table,
@@ -418,6 +493,32 @@ impl QaLedger {
             }
             let bytes = postcard::to_stdvec(&rec)?;
             scene_table.insert((project_id, binary_blake3, scene_id), bytes.as_slice())?;
+
+            match pixel_pass_update {
+                ScenePixelPassUpdate::None => {}
+                ScenePixelPassUpdate::Put(pixel_rec) => {
+                    let sub_key = scene_pixel_pass_key(
+                        &pixel_rec.profile,
+                        pixel_rec.target_lang.as_deref(),
+                    );
+                    let pixel_bytes = postcard::to_stdvec(&pixel_rec)?;
+                    pixel_table.insert(
+                        (
+                            pixel_rec.project_id.as_str(),
+                            pixel_rec.scene_id.as_str(),
+                            sub_key.as_str(),
+                        ),
+                        pixel_bytes.as_slice(),
+                    )?;
+                }
+                ScenePixelPassUpdate::Clear {
+                    profile,
+                    target_lang,
+                } => {
+                    let sub_key = scene_pixel_pass_key(&profile, target_lang.as_deref());
+                    let _ = pixel_table.remove((project_id, scene_id, sub_key.as_str()))?;
+                }
+            }
         }
         write_txn.commit()?;
         Ok(rec)
@@ -678,6 +779,98 @@ impl QaLedger {
         }
         write_txn.commit()?;
         Ok(())
+    }
+
+    pub fn get_scene_pixel_pass(
+        &self,
+        project_id: &str,
+        scene_id: &str,
+        profile: &str,
+        target_lang: Option<&str>,
+    ) -> Result<Option<ScenePixelPassRecord>> {
+        let sub_key = scene_pixel_pass_key(profile, target_lang);
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(SCENE_PIXEL_PASS_TABLE)?;
+        match table.get((project_id, scene_id, sub_key.as_str()))? {
+            Some(guard) => Ok(Some(postcard::from_bytes(guard.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the last passing scene pixel record if and only if the schema version,
+    /// `config_blake3`, and `final_buffer_blake3` all match bit-for-bit for `(project_id, scene_id, profile, target_lang)`.
+    pub fn match_scene_pixel_pass(
+        &self,
+        project_id: &str,
+        scene_id: &str,
+        profile: &str,
+        target_lang: Option<&str>,
+        config_blake3: &str,
+        final_buffer_blake3: &str,
+    ) -> Result<Option<ScenePixelPassRecord>> {
+        let Some(rec) = self.get_scene_pixel_pass(project_id, scene_id, profile, target_lang)?
+        else {
+            return Ok(None);
+        };
+        if rec.schema_version == SCENE_PIXEL_PASS_SCHEMA_VERSION
+            && rec.config_blake3 == config_blake3
+            && rec.final_buffer_blake3 == final_buffer_blake3
+        {
+            Ok(Some(rec))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn put_scene_pixel_pass(&self, record: &ScenePixelPassRecord) -> Result<()> {
+        let sub_key = scene_pixel_pass_key(&record.profile, record.target_lang.as_deref());
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(SCENE_PIXEL_PASS_TABLE)?;
+            let bytes = postcard::to_stdvec(record)?;
+            table.insert(
+                (
+                    record.project_id.as_str(),
+                    record.scene_id.as_str(),
+                    sub_key.as_str(),
+                ),
+                bytes.as_slice(),
+            )?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_scene_pixel_pass(
+        &self,
+        project_id: &str,
+        scene_id: &str,
+        profile: &str,
+        target_lang: Option<&str>,
+    ) -> Result<()> {
+        let sub_key = scene_pixel_pass_key(profile, target_lang);
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(SCENE_PIXEL_PASS_TABLE)?;
+            let _ = table.remove((project_id, scene_id, sub_key.as_str()))?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Counts stored rows in `SCENE_PIXEL_PASS_TABLE` for `(project_id, scene_id)`.
+    pub fn count_scene_pixel_pass_rows(&self, project_id: &str, scene_id: &str) -> Result<usize> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(SCENE_PIXEL_PASS_TABLE)?;
+        let mut count = 0usize;
+        for entry in table.iter()? {
+            let (k, _) = entry?;
+            let (p, s, _) = k.value();
+            if p == project_id && s == scene_id {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     pub fn get_visual_loop(

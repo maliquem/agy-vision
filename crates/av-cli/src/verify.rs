@@ -1,13 +1,15 @@
 use crate::audit::{
-    CaptureHtmlParams, check_dump, check_l10n, CheckL10nParams, recommend_model_for_failed_rules,
+    CaptureHtmlParams, CheckL10nParams, DumpAuditReport, check_dump, check_dump_loaded, check_l10n,
+    compute_pixel_buffer_blake3, compute_scene_pixel_fingerprint, ocr_readiness_blake3,
+    recommend_model_for_failed_rules,
 };
 use crate::html_capture::capture_html;
 use crate::ledger::{
     CachedAuditSummary, CachedTargetDefect, LoopProgressDelta, LoopVerdict, QaLedger,
-    defect_fingerprint,
+    SCENE_PIXEL_PASS_SCHEMA_VERSION, ScenePixelPassRecord, defect_fingerprint,
 };
 use crate::{AuditProfile, CliError, Result};
-use av_format::{Blake3Hasher, MmapRqaBuffer, hash_file_blake3};
+use av_format::{Blake3Hasher, MmapRqaBuffer, blake3_hex, hash_file_blake3, resolve_binary_blake3};
 use av_video::{
     BBox, FindingCategory, FindingSeverity, VisualAuditConfig, VisualAuditProfile, VisualFinding,
     audit_visual_image, render_compact_contact_sheet,
@@ -47,7 +49,7 @@ impl Drop for VerifyVisualSidecarGuard {
     }
 }
 
-const CACHE_SCHEMA_VERSION: u32 = 2;
+const CACHE_SCHEMA_VERSION: u32 = 4;
 const MAX_COMPACT_DEFECTS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
@@ -116,6 +118,10 @@ pub struct VerifyVisualParams {
     pub target_lang: Option<String>,
     #[serde(default)]
     pub expected_text: Option<String>,
+    #[serde(default)]
+    pub no_cache: bool,
+    #[serde(default)]
+    pub force: bool,
 }
 
 fn default_max_iterations() -> u32 {
@@ -153,6 +159,8 @@ impl Default for VerifyVisualParams {
             browser_bin: None,
             target_lang: None,
             expected_text: None,
+            no_cache: false,
+            force: false,
         }
     }
 }
@@ -183,6 +191,10 @@ pub struct VerifyVisualReport {
     pub profile: VerifyProfile,
     pub checked: usize,
     pub cache_hits: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached_pixel_match: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_buffer_blake3: Option<String>,
     pub elapsed_ms: f64,
     pub rules_run: usize,
     pub defect_count: usize,
@@ -216,6 +228,9 @@ impl VerifyVisualReport {
             obj.insert("profile".into(), json!(self.profile));
             obj.insert("checked".into(), json!(self.checked));
             obj.insert("cache_hits".into(), json!(self.cache_hits));
+            if self.cached_pixel_match {
+                obj.insert("cached_pixel_match".into(), json!(true));
+            }
             obj.insert("elapsed_ms".into(), json!(round2(self.elapsed_ms)));
             obj.insert("rules_run".into(), json!(self.rules_run));
             if let Some(iter) = self.iteration {
@@ -476,10 +491,148 @@ fn compute_html_bundle_blake3(html_path: &Path) -> Result<String> {
     Ok(hasher.finalize_hex())
 }
 
-fn compute_target_content_blake3(path: &Path, kind: TargetKind) -> Result<String> {
+fn manifest_audit_profile(eff_profile: VerifyProfile) -> AuditProfile {
+    match eff_profile {
+        VerifyProfile::Ui | VerifyProfile::Game | VerifyProfile::Texture => AuditProfile::Visual,
+        VerifyProfile::L10n => AuditProfile::L10n,
+        VerifyProfile::Full | VerifyProfile::Auto => AuditProfile::Full,
+    }
+}
+
+fn manifest_audit_profile_key(p: AuditProfile) -> &'static str {
+    match p {
+        AuditProfile::Full => "full",
+        AuditProfile::Visual => "visual",
+        AuditProfile::Audio => "audio",
+        AuditProfile::L10n => "l10n",
+    }
+}
+
+fn build_verify_profile_key(
+    kind: TargetKind,
+    eff_prof: VerifyProfile,
+    params: &VerifyVisualParams,
+) -> String {
+    let lang = params
+        .target_lang
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    let exp_hash = params
+        .expected_text
+        .as_deref()
+        .map(|s| blake3_hex(s.as_bytes()).chars().take(16).collect::<String>())
+        .unwrap_or_else(|| "-".to_string());
+    let l10n_active = eff_prof == VerifyProfile::L10n
+        || params.expected_text.is_some()
+        || (kind == TargetKind::Html && params.target_lang.is_some());
+    let ocr_tag = if l10n_active {
+        ocr_readiness_blake3(None)
+            .chars()
+            .take(12)
+            .collect::<String>()
+    } else {
+        "-".to_string()
+    };
     match kind {
-        TargetKind::Png | TargetKind::RqaBuf => Ok(hash_file_blake3(path)?),
-        TargetKind::Html => compute_html_bundle_blake3(path),
+        TargetKind::Html => {
+            let query_hash = params
+                .query
+                .as_deref()
+                .map(|s| blake3_hex(s.as_bytes()).chars().take(12).collect::<String>())
+                .unwrap_or_else(|| "-".to_string());
+            format!(
+                "v{CACHE_SCHEMA_VERSION}:{}:html:{}:{}x{}:q={query_hash}:lang={lang}:exp={exp_hash}:ocr={ocr_tag}",
+                eff_prof.as_str(),
+                params.color_scheme,
+                params.width,
+                params.height,
+            )
+        }
+        _ => format!(
+            "v{CACHE_SCHEMA_VERSION}:{}:lang={lang}:exp={exp_hash}:ocr={ocr_tag}",
+            eff_prof.as_str(),
+        ),
+    }
+}
+
+fn dump_report_to_target_outcome(rep: DumpAuditReport) -> TargetAuditOutcome {
+    let mut defects = Vec::new();
+    let mut rules_run = 0usize;
+
+    if let Some(ref v) = rep.video {
+        rules_run += v.findings.len();
+        for f in &v.findings {
+            if !f.passed {
+                defects.push(CachedTargetDefect {
+                    rule_id: f.rule_id.clone(),
+                    category: "video".into(),
+                    severity: "error".into(),
+                    bbox: f.worst_bbox_px.map(|b| [b.x, b.y, b.width, b.height]),
+                    metric: f.metric_value,
+                    threshold: f.threshold,
+                    fix_hint: truncate_chars(&f.message, 72),
+                });
+            }
+        }
+    }
+    if let Some(ref a) = rep.audio {
+        rules_run += a.findings.len();
+        for f in &a.findings {
+            if !f.passed {
+                defects.push(CachedTargetDefect {
+                    rule_id: f.rule_id.clone(),
+                    category: "audio".into(),
+                    severity: "error".into(),
+                    bbox: None,
+                    metric: f.metric_value,
+                    threshold: f.threshold,
+                    fix_hint: truncate_chars(&f.message, 72),
+                });
+            }
+        }
+    }
+    if let Some(ref l) = rep.l10n {
+        rules_run += l.findings.len();
+        for f in &l.findings {
+            if !f.passed {
+                defects.push(CachedTargetDefect {
+                    rule_id: f.rule_id.clone(),
+                    category: "l10n".into(),
+                    severity: "error".into(),
+                    bbox: None,
+                    metric: f.metric_value,
+                    threshold: f.threshold,
+                    fix_hint: truncate_chars(&f.message, 72),
+                });
+            }
+        }
+    }
+    let sample_image = rep.diagnostics.first().cloned();
+    TargetAuditOutcome {
+        width: 0,
+        height: 0,
+        rules_run,
+        defects,
+        sample_image,
+    }
+}
+
+fn compute_non_manifest_content_blake3(
+    path: &Path,
+    kind: TargetKind,
+) -> Result<(String, Option<String>)> {
+    match kind {
+        TargetKind::Png | TargetKind::RqaBuf => {
+            let px_hash = compute_pixel_buffer_blake3(path)
+                .or_else(|_| hash_file_blake3(path).map_err(CliError::from))?;
+            Ok((px_hash.clone(), Some(px_hash)))
+        }
+        TargetKind::Html => {
+            let h = compute_html_bundle_blake3(path)?;
+            Ok((h, None))
+        }
         TargetKind::Manifest => {
             let manifest_bytes = std::fs::read(path)?;
             let mut hasher = Blake3Hasher::new();
@@ -498,7 +651,7 @@ fn compute_target_content_blake3(path: &Path, kind: TargetKind) -> Result<String
                     }
                 }
             }
-            Ok(hasher.finalize_hex())
+            Ok((hasher.finalize_hex(), None))
         }
     }
 }
@@ -739,71 +892,9 @@ fn audit_single_target_uncached(
             })
         }
         TargetKind::Manifest => {
-            let audit_prof = match eff_profile {
-                VerifyProfile::Ui | VerifyProfile::Game | VerifyProfile::Texture => AuditProfile::Visual,
-                VerifyProfile::L10n => AuditProfile::L10n,
-                VerifyProfile::Full | VerifyProfile::Auto => AuditProfile::Full,
-            };
+            let audit_prof = manifest_audit_profile(eff_profile);
             let rep = check_dump(path, Some(scratch_dir), audit_prof)?;
-            let mut defects = Vec::new();
-            let mut rules_run = 0usize;
-
-            if let Some(ref v) = rep.video {
-                rules_run += v.findings.len();
-                for f in &v.findings {
-                    if !f.passed {
-                        defects.push(CachedTargetDefect {
-                            rule_id: f.rule_id.clone(),
-                            category: "video".into(),
-                            severity: "error".into(),
-                            bbox: f.worst_bbox_px.map(|b| [b.x, b.y, b.width, b.height]),
-                            metric: f.metric_value,
-                            threshold: f.threshold,
-                            fix_hint: truncate_chars(&f.message, 72),
-                        });
-                    }
-                }
-            }
-            if let Some(ref a) = rep.audio {
-                rules_run += a.findings.len();
-                for f in &a.findings {
-                    if !f.passed {
-                        defects.push(CachedTargetDefect {
-                            rule_id: f.rule_id.clone(),
-                            category: "audio".into(),
-                            severity: "error".into(),
-                            bbox: None,
-                            metric: f.metric_value,
-                            threshold: f.threshold,
-                            fix_hint: truncate_chars(&f.message, 72),
-                        });
-                    }
-                }
-            }
-            if let Some(ref l) = rep.l10n {
-                rules_run += l.findings.len();
-                for f in &l.findings {
-                    if !f.passed {
-                        defects.push(CachedTargetDefect {
-                            rule_id: f.rule_id.clone(),
-                            category: "l10n".into(),
-                            severity: "error".into(),
-                            bbox: None,
-                            metric: f.metric_value,
-                            threshold: f.threshold,
-                            fix_hint: truncate_chars(&f.message, 72),
-                        });
-                    }
-                }
-            }
-            let sample_image = rep.diagnostics.first().cloned();
-            Ok(TargetAuditOutcome {
-                width: 0,
-                height: 0,
-                rules_run,
-                defects,
-                sample_image,
-            })
+            Ok(dump_report_to_target_outcome(rep))
         }
         TargetKind::Png | TargetKind::RqaBuf => audit_raster_with_engine(path, eff_profile, params),
     }
@@ -967,8 +1058,11 @@ pub fn verify_visual(
     let targets = expand_targets(&params.targets)?;
     let temp_scratch = tempfile::Builder::new().prefix("av_verify_").tempdir()?;
 
+    let bypass_cache = params.no_cache || params.force;
     let mut total_rules_run = 0usize;
     let mut cache_hits = 0usize;
+    let mut cached_pixel_pass_hits = 0usize;
+    let mut single_target_pixel_hash: Option<String> = None;
     let mut raw_defects: Vec<CompactDefect> = Vec::new();
     let mut first_sample_for_diag: Option<(PathBuf, Option<[u32; 4]>)> = None;
 
@@ -986,10 +1080,12 @@ pub fn verify_visual(
         }
         let kind = classify_target(before_path)?;
         let eff_prof = effective_profile_for(params.profile, kind, before_path);
-        let hash = compute_target_content_blake3(before_path, kind)?;
-        let prof_ver = format!("v{CACHE_SCHEMA_VERSION}:{}", eff_prof.as_str());
+        let (hash, _) = compute_non_manifest_content_blake3(before_path, kind)?;
+        let prof_ver = build_verify_profile_key(kind, eff_prof, params);
 
-        let outcome = if let Some(db) = ledger
+        let outcome = if !bypass_cache
+            && kind != TargetKind::Manifest
+            && let Some(db) = ledger
             && let Some(cached) = db.get_cached_audit(&hash, &prof_ver)?
         {
             cache_hits += 1;
@@ -1008,7 +1104,9 @@ pub fn verify_visual(
                 params,
                 &temp_scratch.path().join(format!("before_{idx}")),
             )?;
-            if let Some(db) = ledger {
+            if kind != TargetKind::Manifest
+                && let Some(db) = ledger
+            {
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -1046,64 +1144,193 @@ pub fn verify_visual(
     for (idx, target_path) in targets.iter().enumerate() {
         let kind = classify_target(target_path)?;
         let eff_prof = effective_profile_for(params.profile, kind, target_path);
-        let prof_ver = match kind {
-            TargetKind::Html => format!(
-                "v{CACHE_SCHEMA_VERSION}:{}:html:{}:{}x{}",
-                eff_prof.as_str(),
-                params.color_scheme,
-                params.width,
-                params.height
-            ),
-            _ => format!("v{CACHE_SCHEMA_VERSION}:{}", eff_prof.as_str()),
-        };
-        let hash = compute_target_content_blake3(target_path, kind)?;
         let target_label = short_target_name(target_path);
 
         let mut hit_cached = false;
-        let outcome = if let Some(db) = ledger
-            && let Some(cached) = db.get_cached_audit(&hash, &prof_ver)?
-        {
-            hit_cached = true;
-            cache_hits += 1;
-            let sample = if !cached.passed && matches!(kind, TargetKind::Png | TargetKind::RqaBuf) {
-                Some(target_path.clone())
+        let mut hit_pixel_pass = false;
+
+        let outcome = if kind == TargetKind::Manifest {
+            // Manifest targets use SCENE_PIXEL_PASS_TABLE exclusively (never AUDIT_CACHE_TABLE),
+            // eliminating dual-cache desync and redundant frame decoding/hashing.
+            let base = target_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            let audit_prof = manifest_audit_profile(eff_prof);
+            let prof_k = manifest_audit_profile_key(audit_prof);
+            let parsed_manifest = av_format::DumpManifest::from_file(target_path)?;
+            let m_project_id = parsed_manifest.project_id.clone();
+            let m_scene_id = parsed_manifest.scene_id.clone();
+            let m_target_lang = if audit_prof.run_l10n() {
+                parsed_manifest
+                    .l10n
+                    .as_ref()
+                    .and_then(|l| l.target_lang.clone())
+                    .filter(|s| !s.trim().is_empty())
             } else {
                 None
             };
-            TargetAuditOutcome {
-                width: cached.width,
-                height: cached.height,
-                rules_run: cached.rules_run,
-                defects: cached.defects,
-                sample_image: sample,
+
+            let mut fp = if !bypass_cache {
+                compute_scene_pixel_fingerprint(&parsed_manifest, &base, audit_prof).ok()
+            } else {
+                None
+            };
+            if targets.len() == 1 {
+                single_target_pixel_hash = fp.as_ref().and_then(|f| f.final_buffer_blake3.clone());
+            }
+
+            if !bypass_cache
+                && let Some(db) = ledger
+                && let Some(ref fp_val) = fp
+                && let Some(ref final_h) = fp_val.final_buffer_blake3
+                && db
+                    .match_scene_pixel_pass(
+                        &m_project_id,
+                        &m_scene_id,
+                        prof_k,
+                        fp_val.target_lang.as_deref(),
+                        &fp_val.config_blake3,
+                        final_h,
+                    )?
+                    .is_some()
+            {
+                hit_cached = true;
+                hit_pixel_pass = true;
+                cache_hits += 1;
+                TargetAuditOutcome {
+                    width: 0,
+                    height: 0,
+                    rules_run: 0,
+                    defects: Vec::new(),
+                    sample_image: None,
+                }
+            } else {
+                let resolved_bin = parsed_manifest.resolve_binary_path(&base);
+                let bin_h = resolve_binary_blake3(
+                    resolved_bin.as_deref(),
+                    parsed_manifest.binary_blake3.as_deref(),
+                )?;
+                let manifest_for_fp = if bypass_cache && ledger.is_some() {
+                    Some(parsed_manifest.clone())
+                } else {
+                    None
+                };
+                let precomputed_final = fp.as_ref().and_then(|f| f.final_buffer_blake3.clone());
+                let rep = check_dump_loaded(
+                    target_path.clone(),
+                    &base,
+                    parsed_manifest,
+                    resolved_bin,
+                    bin_h.clone(),
+                    Some(&temp_scratch.path().join(format!("target_{idx}"))),
+                    audit_prof,
+                    precomputed_final,
+                )?;
+                if targets.len() == 1 && single_target_pixel_hash.is_none() {
+                    single_target_pixel_hash = rep.final_buffer_blake3.clone();
+                }
+                let out = dump_report_to_target_outcome(rep);
+                if let Some(db) = ledger {
+                    if out.defects.is_empty() {
+                        if fp.is_none()
+                            && let Some(ref m_fp) = manifest_for_fp
+                        {
+                            fp = compute_scene_pixel_fingerprint(m_fp, &base, audit_prof).ok();
+                        }
+                        if let Some(ref fp_val) = fp
+                            && let Some(ref final_h) = fp_val.final_buffer_blake3
+                        {
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            if targets.len() == 1 && single_target_pixel_hash.is_none() {
+                                single_target_pixel_hash = Some(final_h.clone());
+                            }
+                            db.put_scene_pixel_pass(&ScenePixelPassRecord {
+                                schema_version: SCENE_PIXEL_PASS_SCHEMA_VERSION,
+                                project_id: m_project_id,
+                                scene_id: m_scene_id,
+                                profile: prof_k.to_string(),
+                                target_lang: fp_val.target_lang.clone(),
+                                config_blake3: fp_val.config_blake3.clone(),
+                                final_buffer_blake3: final_h.clone(),
+                                source_binary_blake3: bin_h,
+                                passed_at_epoch_s: ts,
+                            })?;
+                        }
+                    } else {
+                        db.clear_scene_pixel_pass(
+                            &m_project_id,
+                            &m_scene_id,
+                            prof_k,
+                            m_target_lang.as_deref(),
+                        )?;
+                    }
+                }
+                out
             }
         } else {
-            let out = audit_single_target_uncached(
-                target_path,
-                kind,
-                eff_prof,
-                params,
-                &temp_scratch.path().join(format!("target_{idx}")),
-            )?;
-            if let Some(db) = ledger {
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let _ = db.put_cached_audit(&CachedAuditSummary {
-                    schema_version: CACHE_SCHEMA_VERSION,
-                    content_blake3: hash,
-                    profile_version: prof_ver,
-                    width: out.width,
-                    height: out.height,
-                    passed: out.defects.is_empty(),
-                    rules_run: out.rules_run,
-                    defects: out.defects.clone(),
-                    cached_at_epoch_s: ts,
-                });
+            let prof_ver = build_verify_profile_key(kind, eff_prof, params);
+            let (hash, target_pixel_hash) = compute_non_manifest_content_blake3(target_path, kind)?;
+            if targets.len() == 1 {
+                single_target_pixel_hash = target_pixel_hash.clone();
             }
-            out
+
+            if !bypass_cache
+                && let Some(db) = ledger
+                && let Some(cached) = db.get_cached_audit(&hash, &prof_ver)?
+            {
+                hit_cached = true;
+                cache_hits += 1;
+                // Only pixel-hashed targets (.png/.rqabuf) report `cached_pixel_match: true`
+                // (never HTML/non-pixel targets).
+                if cached.passed && target_pixel_hash.is_some() {
+                    hit_pixel_pass = true;
+                }
+                let sample =
+                    if !cached.passed && matches!(kind, TargetKind::Png | TargetKind::RqaBuf) {
+                        Some(target_path.clone())
+                    } else {
+                        None
+                    };
+                TargetAuditOutcome {
+                    width: cached.width,
+                    height: cached.height,
+                    rules_run: cached.rules_run,
+                    defects: cached.defects,
+                    sample_image: sample,
+                }
+            } else {
+                let out = audit_single_target_uncached(
+                    target_path,
+                    kind,
+                    eff_prof,
+                    params,
+                    &temp_scratch.path().join(format!("target_{idx}")),
+                )?;
+                if let Some(db) = ledger {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    db.put_cached_audit(&CachedAuditSummary {
+                        schema_version: CACHE_SCHEMA_VERSION,
+                        content_blake3: hash,
+                        profile_version: prof_ver,
+                        width: out.width,
+                        height: out.height,
+                        passed: out.defects.is_empty(),
+                        rules_run: out.rules_run,
+                        defects: out.defects.clone(),
+                        cached_at_epoch_s: ts,
+                    })?;
+                }
+                out
+            }
         };
+
+        if hit_pixel_pass {
+            cached_pixel_pass_hits += 1;
+        }
 
         // If HTML failed on a cache hit and diag_summary is requested, materialize a PNG sample
         let sample_for_target = if outcome.sample_image.is_some() {
@@ -1219,12 +1446,17 @@ pub fn verify_visual(
         None
     };
 
+    let cached_pixel_match =
+        passed && !targets.is_empty() && cached_pixel_pass_hits == targets.len();
+
     let report = VerifyVisualReport {
         verdict,
         passed,
         profile: params.profile,
         checked: targets.len(),
         cache_hits,
+        cached_pixel_match,
+        final_buffer_blake3: single_target_pixel_hash,
         elapsed_ms,
         rules_run: total_rules_run,
         defect_count,

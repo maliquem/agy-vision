@@ -1,7 +1,7 @@
 use av_cli::audit::{
-    CaptureHtmlParams, CheckL10nParams, HtmlViewportVariant, PlanL10nParams, SetupOcrParams,
-    build_gallery, capture_html, check_dump, diff_golden, plan_l10n, promote_golden, run_batch,
-    run_scene, setup_ocr,
+    CaptureHtmlParams, CheckL10nParams, DEFAULT_EXEC_TIMEOUT, HtmlViewportVariant, PlanL10nParams,
+    RunSceneOptions, SetupOcrParams, build_gallery, capture_html, check_dump, diff_golden,
+    plan_l10n, promote_golden, run_batch_with_options, run_scene_with_options, setup_ocr,
 };
 use av_cli::ledger::QaLedger;
 use av_cli::verify::{MaxTokensMode, VerifyProfile, VerifyVisualParams, verify_visual};
@@ -51,6 +51,12 @@ enum Commands {
         profile: AuditProfile,
         #[arg(long, num_args = 1..)]
         exec: Option<Vec<String>>,
+        /// Bypass per-scene pixel-hash PASS cache and run full audit
+        #[arg(long)]
+        no_cache: bool,
+        /// Force full verification (alias for --no-cache)
+        #[arg(long)]
+        force: bool,
     },
     /// Run QA on multiple scene manifests and update qa_ledger.redb
     RunBatch {
@@ -62,6 +68,12 @@ enum Commands {
         out_dir: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = AuditProfile::Full)]
         profile: AuditProfile,
+        /// Bypass per-scene pixel-hash PASS cache and run full audit
+        #[arg(long)]
+        no_cache: bool,
+        /// Force full verification (alias for --no-cache)
+        #[arg(long)]
+        force: bool,
     },
     /// Compare a scene dump Final buffer against its promoted golden
     DiffGolden {
@@ -211,6 +223,12 @@ struct VerifyVisualArgs {
     target_lang: Option<String>,
     #[arg(long)]
     expected_text: Option<String>,
+    /// Bypass BLAKE3 pixel/content cache and run full verification
+    #[arg(long)]
+    no_cache: bool,
+    /// Force full verification (alias for --no-cache)
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -328,6 +346,8 @@ fn run() -> Result<bool> {
                 browser_bin: a.browser_bin,
                 target_lang: a.target_lang,
                 expected_text: a.expected_text,
+                no_cache: a.no_cache,
+                force: a.force,
             };
             let report = verify_visual(Some(&db), &params)?;
             if a.max_tokens_mode == MaxTokensMode::Verbose {
@@ -362,14 +382,18 @@ fn run() -> Result<bool> {
             out_dir,
             profile,
             exec,
+            no_cache,
+            force,
         } => {
             let db = QaLedger::open(&ledger)?;
-            let report = run_scene(
+            let report = run_scene_with_options(
                 &db,
                 &manifest,
                 out_dir.as_deref(),
                 profile,
                 exec.as_deref(),
+                DEFAULT_EXEC_TIMEOUT,
+                &RunSceneOptions { no_cache, force },
             )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(report.passed)
@@ -379,9 +403,17 @@ fn run() -> Result<bool> {
             manifests,
             out_dir,
             profile,
+            no_cache,
+            force,
         } => {
             let db = QaLedger::open(&ledger)?;
-            let report = run_batch(&db, &manifests, out_dir.as_deref(), profile)?;
+            let report = run_batch_with_options(
+                &db,
+                &manifests,
+                out_dir.as_deref(),
+                profile,
+                &RunSceneOptions { no_cache, force },
+            )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(report.passed)
         }

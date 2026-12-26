@@ -2037,3 +2037,679 @@ fn verify_visual_cache_loop_fsm_diff_dom_and_mcp_token_budget() {
     }
     let _ = MaxTokensMode::Compact;
 }
+
+#[test]
+fn per_scene_frame_hash_delta_skip_invalidation_and_force_flags() {
+    use av_cli::audit::{
+        RunSceneOptions, compute_pixel_buffer_blake3, run_batch_with_options,
+        run_scene_with_options,
+    };
+    use av_cli::verify::{VerifyProfile, VerifyVisualParams, verify_visual};
+
+    let dir = tempdir().unwrap();
+    let bin = dir.path().join("recomp_delta.exe");
+    std::fs::write(&bin, b"recomp binary build v1").unwrap();
+
+    let m_a = make_clean_scene(dir.path(), "delta_proj", "scene_a", &bin, false);
+    let m_b = make_clean_scene(dir.path(), "delta_proj", "scene_b", &bin, false);
+    let ledger_path = dir.path().join("delta_ledger.redb");
+    let ledger = QaLedger::open(&ledger_path).unwrap();
+
+    // 1. Initial full run on binary v1 -> PASS, not cached, records final_buffer_blake3
+    let rep_a1 = run_scene(&ledger, &m_a, None, AuditProfile::Full, None).unwrap();
+    assert!(rep_a1.passed, "initial scene_a must pass: {rep_a1:#?}");
+    assert!(!rep_a1.cached_pixel_match);
+    let hash_a1 = rep_a1
+        .final_buffer_blake3
+        .clone()
+        .expect("expected final_buffer_blake3 on DumpAuditReport");
+    assert_eq!(hash_a1.len(), 64);
+
+    let rep_b1 = run_scene(&ledger, &m_b, None, AuditProfile::Full, None).unwrap();
+    assert!(rep_b1.passed);
+    assert!(!rep_b1.cached_pixel_match);
+
+    // 2. Rebuild binary (v1 -> v2) -> binary_blake3 invalidates ledger to Stale (anti-shortcut intact!)
+    std::fs::write(&bin, b"recomp binary build v2 (unrelated subsystem edit)").unwrap();
+    let stale_status = ledger.suite_status("delta_proj", Some(&bin)).unwrap();
+    assert!(!stale_status.ready_for_gallery);
+    assert!(stale_status.scenes.iter().all(|s| s.status == SceneStatus::Stale));
+    assert!(build_gallery(&ledger, "delta_proj", &dir.path().join("gal_blocked.html"), Some(&bin)).is_err());
+
+    // 3. Re-run scene_a on binary v2 with bit-identical rendered pixels -> instant 0-token cached PASS!
+    let rep_a2 = run_scene(&ledger, &m_a, None, AuditProfile::Full, None).unwrap();
+    assert!(rep_a2.passed);
+    assert!(rep_a2.cached_pixel_match, "identical pixels must hit deterministic pixel-hash cache");
+    assert_eq!(rep_a2.final_buffer_blake3.as_deref(), Some(hash_a1.as_str()));
+    assert_ne!(rep_a2.binary_blake3, rep_a1.binary_blake3);
+    assert_eq!(rep_a2.recommended_model.subagent_model, "flash");
+
+    // 4. Flip exactly 1 bit (LSB) of 1 channel of 1 pixel in scene_b/f0.rqabuf -> MUST miss cache & run full audit!
+    let f0_b_path = dir.path().join("scene_b").join("f0.rqabuf");
+    let mut f0_bytes = std::fs::read(&f0_b_path).unwrap();
+    let hash_b_before = compute_pixel_buffer_blake3(&f0_b_path).unwrap();
+    // Payload starts at byte 64; flip LSB of pixel (0, 0) R channel
+    f0_bytes[64] ^= 0x01;
+    std::fs::write(&f0_b_path, &f0_bytes).unwrap();
+    let hash_b_after = compute_pixel_buffer_blake3(&f0_b_path).unwrap();
+    assert_ne!(hash_b_before, hash_b_after, "1-bit pixel flip MUST change final_buffer_blake3");
+
+    let rep_b2 = run_scene(&ledger, &m_b, None, AuditProfile::Full, None).unwrap();
+    assert!(rep_b2.passed, "1-bit clean pixel shift should still pass full audit: {rep_b2:#?}");
+    assert!(
+        !rep_b2.cached_pixel_match,
+        "1-bit pixel diff MUST cause cache miss and run full verification"
+    );
+    assert!(rep_b2.video.is_some(), "full verification must populate video report");
+
+    // Gallery now unlocks on binary v2 after both scenes verified!
+    let gal_ok = build_gallery(&ledger, "delta_proj", &dir.path().join("gal_v2.html"), Some(&bin)).unwrap();
+    assert_eq!(gal_ok.scene_count, 2);
+
+    // 5. Profile change (Full -> Visual) MUST miss cache
+    let rep_a_vis = run_scene(&ledger, &m_a, None, AuditProfile::Visual, None).unwrap();
+    assert!(rep_a_vis.passed);
+    assert!(!rep_a_vis.cached_pixel_match, "profile change must miss pixel-pass cache");
+
+    // Second run with Visual now hits cache
+    let rep_a_vis_hit = run_scene(&ledger, &m_a, None, AuditProfile::Visual, None).unwrap();
+    assert!(rep_a_vis_hit.passed);
+    assert!(rep_a_vis_hit.cached_pixel_match);
+
+    // 6. Explicit --no-cache and --force MUST bypass cache
+    let rep_no_cache = run_scene_with_options(
+        &ledger,
+        &m_a,
+        None,
+        AuditProfile::Full,
+        None,
+        Duration::from_secs(30),
+        &RunSceneOptions {
+            no_cache: true,
+            force: false,
+        },
+    )
+    .unwrap();
+    assert!(rep_no_cache.passed);
+    assert!(!rep_no_cache.cached_pixel_match, "no_cache=true must bypass pixel cache");
+    assert!(rep_no_cache.video.is_some());
+
+    let rep_force = run_scene_with_options(
+        &ledger,
+        &m_a,
+        None,
+        AuditProfile::Full,
+        None,
+        Duration::from_secs(30),
+        &RunSceneOptions {
+            no_cache: false,
+            force: true,
+        },
+    )
+    .unwrap();
+    assert!(rep_force.passed);
+    assert!(!rep_force.cached_pixel_match, "force=true must bypass pixel cache");
+    assert!(rep_force.video.is_some());
+
+    // 7. run_batch_with_options aggregates cached_pixel_matches (2 cached by default, 0 with force)
+    let batch_cached = run_batch_with_options(
+        &ledger,
+        &[m_a.clone(), m_b.clone()],
+        None,
+        AuditProfile::Full,
+        &RunSceneOptions::default(),
+    )
+    .unwrap();
+    assert!(batch_cached.passed);
+    assert_eq!(batch_cached.cached_pixel_matches, 2);
+
+    let batch_forced = run_batch_with_options(
+        &ledger,
+        &[m_a.clone(), m_b.clone()],
+        None,
+        AuditProfile::Full,
+        &RunSceneOptions {
+            no_cache: false,
+            force: true,
+        },
+    )
+    .unwrap();
+    assert!(batch_forced.passed);
+    assert_eq!(batch_forced.cached_pixel_matches, 0);
+
+    // 8. L10N target_lang change MUST invalidate scene pixel cache
+    let png_l10n = dir.path().join("dlg_delta.png");
+    let mut img = image::RgbaImage::from_pixel(160, 64, image::Rgba([20, 30, 70, 255]));
+    for x in (16..100).step_by(6) {
+        for dy in 0..8 {
+            img.put_pixel(x, 20 + dy, image::Rgba([245, 245, 245, 255]));
+        }
+        img.put_pixel(x + 1, 20, image::Rgba([245, 245, 245, 255]));
+        img.put_pixel(x + 2, 20, image::Rgba([245, 245, 245, 255]));
+        img.put_pixel(x + 2, 24, image::Rgba([245, 245, 245, 255]));
+    }
+    img.save_with_format(&png_l10n, image::ImageFormat::Png).unwrap();
+
+    let l10n_manifest = dir.path().join("l10n_delta_manifest.json");
+    let write_l10n_manifest = |lang: &str| {
+        std::fs::write(
+            &l10n_manifest,
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 1,
+                "project_id": "delta_l10n",
+                "binary_path": bin.to_string_lossy(),
+                "scene_id": "dlg_scene",
+                "frames": [{ "frame_index": 0, "buffers": { "final": "dlg_delta.png" } }],
+                "l10n": {
+                    "target_lang": lang,
+                    "enable_paddle_ocr": false,
+                    "expected_boxes": [{
+                        "expected_text": "Hello world!",
+                        "roi": [8, 12, 140, 36],
+                        "border_inset_px": 2
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    write_l10n_manifest("pt-BR");
+    let l1 = run_scene(&ledger, &l10n_manifest, None, AuditProfile::L10n, None).unwrap();
+    assert!(l1.passed);
+    assert!(!l1.cached_pixel_match);
+
+    let l2 = run_scene(&ledger, &l10n_manifest, None, AuditProfile::L10n, None).unwrap();
+    assert!(l2.passed);
+    assert!(l2.cached_pixel_match, "same target_lang + identical pixels must hit cache");
+
+    write_l10n_manifest("en");
+    let l3 = run_scene(&ledger, &l10n_manifest, None, AuditProfile::L10n, None).unwrap();
+    assert!(l3.passed);
+    assert!(!l3.cached_pixel_match, "changing target_lang MUST miss scene pixel cache");
+
+    // 9. verify_visual: identical pixels -> cached_pixel_match=true; 1-bit diff -> miss;
+    //    profile/target_lang change -> miss; no_cache/force -> miss; cross-compat with run_scene ledger
+    let vv_m1 = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![m_a.clone()],
+            profile: VerifyProfile::Full,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(vv_m1.passed);
+    assert!(
+        vv_m1.cached_pixel_match,
+        "verify_visual on manifest already passed in run_scene must hit SCENE_PIXEL_PASS_TABLE"
+    );
+    assert_eq!(vv_m1.to_compact_json()["cached_pixel_match"], json!(true));
+
+    let vv_png1 = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![png_l10n.clone()],
+            profile: VerifyProfile::Ui,
+            target_lang: Some("pt-BR".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(vv_png1.passed);
+    assert!(!vv_png1.cached_pixel_match);
+    let png_hash1 = vv_png1.final_buffer_blake3.clone().unwrap();
+
+    let vv_png2 = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![png_l10n.clone()],
+            profile: VerifyProfile::Ui,
+            target_lang: Some("pt-BR".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(vv_png2.passed);
+    assert!(vv_png2.cached_pixel_match);
+    assert_eq!(vv_png2.cache_hits, 1);
+
+    // Changing target_lang in verify_visual MUST miss cache
+    let vv_png_lang = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![png_l10n.clone()],
+            profile: VerifyProfile::Ui,
+            target_lang: Some("en".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(vv_png_lang.passed);
+    assert!(!vv_png_lang.cached_pixel_match);
+    assert_eq!(vv_png_lang.cache_hits, 0);
+
+    // Changing profile in verify_visual MUST miss cache
+    let vv_png_prof = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![png_l10n.clone()],
+            profile: VerifyProfile::Game,
+            target_lang: Some("pt-BR".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(vv_png_prof.passed);
+    assert!(!vv_png_prof.cached_pixel_match);
+    assert_eq!(vv_png_prof.cache_hits, 0);
+
+    // Explicit force=true & no_cache=true MUST miss cache
+    let vv_png_force = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![png_l10n.clone()],
+            profile: VerifyProfile::Ui,
+            target_lang: Some("pt-BR".into()),
+            force: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(vv_png_force.passed);
+    assert!(!vv_png_force.cached_pixel_match);
+    assert_eq!(vv_png_force.cache_hits, 0);
+
+    // 1-bit pixel flip in PNG MUST miss cache
+    let p0 = img.get_pixel_mut(0, 0);
+    p0[0] ^= 0x01;
+    img.save_with_format(&png_l10n, image::ImageFormat::Png).unwrap();
+    let vv_png_1bit = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![png_l10n.clone()],
+            profile: VerifyProfile::Ui,
+            target_lang: Some("pt-BR".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(vv_png_1bit.passed);
+    assert!(!vv_png_1bit.cached_pixel_match);
+    assert_eq!(vv_png_1bit.cache_hits, 0);
+    assert_ne!(vv_png_1bit.final_buffer_blake3.as_deref(), Some(png_hash1.as_str()));
+
+    // 10. Failed scene MUST NOT hit PASS pixel cache & clears any prior PASS entry
+    let m_fail_check = make_clean_scene(dir.path(), "delta_proj", "scene_a", &bin, true);
+    let rep_a_fail = run_scene(&ledger, &m_fail_check, None, AuditProfile::Full, None).unwrap();
+    assert!(!rep_a_fail.passed);
+    assert!(!rep_a_fail.cached_pixel_match);
+    // Re-running the same failing pixels must still fail and never claim cached_pixel_match
+    let rep_a_fail2 = run_scene(&ledger, &m_fail_check, None, AuditProfile::Full, None).unwrap();
+    assert!(!rep_a_fail2.passed);
+    assert!(!rep_a_fail2.cached_pixel_match);
+    // Restore clean scene_a and re-pass for CLI/MCP checks below
+    let m_a = make_clean_scene(dir.path(), "delta_proj", "scene_a", &bin, false);
+    let rep_a_restored = run_scene(&ledger, &m_a, None, AuditProfile::Full, None).unwrap();
+    assert!(rep_a_restored.passed);
+    assert!(!rep_a_restored.cached_pixel_match);
+
+    // 11. PNG container invariance: different PNG compression level for identical pixels -> SAME final_buffer_blake3 & cache hit
+    let png_fast = dir.path().join("same_pixels_fast.png");
+    let png_best = dir.path().join("same_pixels_best.png");
+    {
+        use image::ImageEncoder;
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        let f_fast = std::fs::File::create(&png_fast).unwrap();
+        PngEncoder::new_with_quality(f_fast, CompressionType::Fast, FilterType::NoFilter)
+            .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let f_best = std::fs::File::create(&png_best).unwrap();
+        PngEncoder::new_with_quality(f_best, CompressionType::Best, FilterType::Adaptive)
+            .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8)
+            .unwrap();
+    }
+    assert_ne!(
+        std::fs::read(&png_fast).unwrap(),
+        std::fs::read(&png_best).unwrap(),
+        "PNG container bytes should differ across compression modes"
+    );
+    assert_eq!(
+        compute_pixel_buffer_blake3(&png_fast).unwrap(),
+        compute_pixel_buffer_blake3(&png_best).unwrap(),
+        "identical RGBA pixels must produce identical final_buffer_blake3 regardless of PNG container compression"
+    );
+    let vv_fast = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![png_fast],
+            profile: VerifyProfile::Ui,
+            target_lang: Some("pt-BR".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(vv_fast.passed);
+    assert!(vv_fast.cached_pixel_match, "identical pixels already cached by vv_png_1bit must hit cache");
+
+    // 12. CLI --no-cache / --force + MCP av_run_scene / av_run_batch / av_verify_visual round-trip
+    drop(ledger);
+    let sidecar_dir = dir.path().join("delta_sidecar");
+    let exe = env!("CARGO_BIN_EXE_agy-vision");
+
+    let cli_hit = Command::new(exe)
+        .env("AGY_VISION_AUTOQA_DIR", &sidecar_dir)
+        .args([
+            "run-scene",
+            "--ledger",
+            ledger_path.to_str().unwrap(),
+            "--manifest",
+            m_a.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_hit.status.success());
+    let cli_hit_json: Value = serde_json::from_slice(&cli_hit.stdout).unwrap();
+    assert_eq!(cli_hit_json["cached_pixel_match"], json!(true));
+
+    let cli_no_cache = Command::new(exe)
+        .env("AGY_VISION_AUTOQA_DIR", &sidecar_dir)
+        .args([
+            "run-scene",
+            "--ledger",
+            ledger_path.to_str().unwrap(),
+            "--manifest",
+            m_a.to_str().unwrap(),
+            "--no-cache",
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_no_cache.status.success());
+    let cli_nc_json: Value = serde_json::from_slice(&cli_no_cache.stdout).unwrap();
+    assert!(cli_nc_json.get("cached_pixel_match").is_none());
+
+    let mcp_req = format!(
+        "{}\n{}\n{}\n",
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "av_run_batch", "arguments": { "manifests": [m_a, m_b] } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "av_verify_visual", "arguments": { "targets": [png_l10n.clone()], "profile": "ui", "target_lang": "pt-BR", "force": true } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "av_verify_visual", "arguments": { "targets": [png_l10n], "profile": "ui", "target_lang": "pt-BR" } }
+        })
+    );
+    let mut mcp_out = Vec::new();
+    serve_io(
+        Cursor::new(mcp_req.as_bytes()),
+        &mut mcp_out,
+        AuditProfile::Full,
+        &ledger_path,
+    )
+    .unwrap();
+    let resps: Vec<Value> = String::from_utf8(mcp_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 3);
+    assert_eq!(resps[0]["result"]["structuredContent"]["cached_pixel_matches"], 2);
+    assert_eq!(resps[1]["result"]["structuredContent"]["cache_hits"], 0);
+    assert!(resps[1]["result"]["structuredContent"].get("cached_pixel_match").is_none());
+    assert_eq!(resps[2]["result"]["structuredContent"]["cache_hits"], 1);
+    assert_eq!(resps[2]["result"]["structuredContent"]["cached_pixel_match"], json!(true));
+    let compact_hit_text: Value =
+        serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(compact_hit_text["cached_pixel_match"], json!(true));
+}
+
+#[test]
+fn regression_analise_l10n_aux_audio_semantic_html_and_single_row_overwrite() {
+    use av_cli::audit::compute_pixel_buffer_blake3;
+    use av_cli::verify::{VerifyProfile, VerifyVisualParams, verify_visual};
+
+    let dir = tempdir().unwrap();
+    let ledger = QaLedger::open(dir.path().join("reg_ledger.redb")).unwrap();
+    let bin = dir.path().join("game_reg.exe");
+    std::fs::write(&bin, b"reg binary v1").unwrap();
+
+    // 1. Regression (Finding #2): identical pixels with different hdr.semantic (Final vs UiPlane)
+    //    MUST produce different pixel hashes and MUST NOT falsely hit verify_visual cache.
+    let (w, h) = (32u32, 32u32);
+    let flags = FLAG_TOP_LEFT_ORIGIN | FLAG_SRGB;
+    let pixels = vec![[120u8, 150, 180, 255]; (w * h) as usize];
+    let buf_final = dir.path().join("same_final.rqabuf");
+    let buf_ui = dir.path().join("same_ui.rqabuf");
+    write_rqabuf_rgba8(&buf_final, w, h, 0, RqaSemantic::Final, 0, flags, &pixels).unwrap();
+    write_rqabuf_rgba8(&buf_ui, w, h, 0, RqaSemantic::UiPlane, 0, flags, &pixels).unwrap();
+
+    let h_final = compute_pixel_buffer_blake3(&buf_final).unwrap();
+    let h_ui = compute_pixel_buffer_blake3(&buf_ui).unwrap();
+    assert_ne!(
+        h_final, h_ui,
+        "hdr.semantic (Final vs UiPlane) MUST change compute_pixel_buffer_blake3"
+    );
+
+    let vv_f = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![buf_final],
+            profile: VerifyProfile::Game,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(vv_f.cache_hits, 0);
+
+    let vv_u = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![buf_ui],
+            profile: VerifyProfile::Game,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        vv_u.cache_hits, 0,
+        "UiPlane buffer with identical pixels to Final MUST NOT hit Final cache"
+    );
+
+    // 2. Regression (Findings #1 & #6): AuditProfile::L10n MUST invalidate when UiPlane/ScenePostFx
+    //    or audio.wav mutates, AND config edits must overwrite in-place (no orphan rows).
+    let l10n_dir = dir.path().join("l10n_aux");
+    std::fs::create_dir_all(&l10n_dir).unwrap();
+
+    let png_path = l10n_dir.join("dlg.png");
+    let mut img = image::RgbaImage::from_pixel(160, 64, image::Rgba([20, 30, 70, 255]));
+    for x in (16..100).step_by(6) {
+        for dy in 0..8 {
+            img.put_pixel(x, 20 + dy, image::Rgba([245, 245, 245, 255]));
+        }
+        img.put_pixel(x + 1, 20, image::Rgba([245, 245, 245, 255]));
+        img.put_pixel(x + 2, 20, image::Rgba([245, 245, 245, 255]));
+        img.put_pixel(x + 2, 24, image::Rgba([245, 245, 245, 255]));
+    }
+    img.save_with_format(&png_path, image::ImageFormat::Png).unwrap();
+
+    let ui_path = l10n_dir.join("ui.rqabuf");
+    let mut ui_px = vec![[0u8, 0, 0, 0]; (160 * 64) as usize];
+    for y in 16..32 {
+        for x in 16..48 {
+            ui_px[(y * 160 + x) as usize] = [240, 240, 240, 255];
+        }
+    }
+    write_rqabuf_rgba8(&ui_path, 160, 64, 0, RqaSemantic::UiPlane, 0, flags, &ui_px).unwrap();
+
+    let wav_path = l10n_dir.join("voice.wav");
+    let sr = 48_000u32;
+    let frames = (sr / 8) as usize;
+    let mut samples = vec![0.0f32; frames * 2];
+    write_wav_f32_stereo(&wav_path, sr, &samples).unwrap();
+
+    let manifest_path = l10n_dir.join("manifest.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "project_id": "l10n_aux_proj",
+            "binary_path": bin.to_string_lossy(),
+            "scene_id": "scene_l10n_aux",
+            "frames": [{
+                "frame_index": 0,
+                "buffers": { "final": "dlg.png", "ui_plane": "ui.rqabuf" }
+            }],
+            "audio": { "wav_path": "voice.wav" },
+            "l10n": {
+                "target_lang": "pt-BR",
+                "enable_paddle_ocr": false,
+                "expected_boxes": [{
+                    "expected_text": "Hello world!",
+                    "roi": [8, 12, 140, 36],
+                    "border_inset_px": 2
+                }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let r1 = run_scene(&ledger, &manifest_path, None, AuditProfile::L10n, None).unwrap();
+    assert!(r1.passed, "initial L10n run must pass: {r1:#?}");
+    assert!(!r1.cached_pixel_match);
+
+    let r2 = run_scene(&ledger, &manifest_path, None, AuditProfile::L10n, None).unwrap();
+    assert!(r2.passed);
+    assert!(r2.cached_pixel_match, "identical L10n inputs must hit cache");
+
+    // Mutate 1 bit in UiPlane while keeping Final PNG untouched -> MUST miss L10n cache!
+    ui_px[0][0] ^= 0x01;
+    write_rqabuf_rgba8(&ui_path, 160, 64, 0, RqaSemantic::UiPlane, 0, flags, &ui_px).unwrap();
+    let r3 = run_scene(&ledger, &manifest_path, None, AuditProfile::L10n, None).unwrap();
+    assert!(r3.passed);
+    assert!(
+        !r3.cached_pixel_match,
+        "mutating UiPlane MUST invalidate AuditProfile::L10n cache"
+    );
+
+    // Mutate audio.wav while keeping Final + UiPlane untouched -> MUST miss L10n cache!
+    samples[10] = 0.05;
+    write_wav_f32_stereo(&wav_path, sr, &samples).unwrap();
+    let r4 = run_scene(&ledger, &manifest_path, None, AuditProfile::L10n, None).unwrap();
+    assert!(r4.passed);
+    assert!(
+        !r4.cached_pixel_match,
+        "mutating audio.wav MUST invalidate AuditProfile::L10n cache"
+    );
+
+    // Finding #6: all config overwrites for (project, scene, l10n, pt-BR) keep exactly 1 row (no orphan accumulation)
+    assert_eq!(
+        ledger
+            .count_scene_pixel_pass_rows("l10n_aux_proj", "scene_l10n_aux")
+            .unwrap(),
+        1,
+        "config/aux/audio edits must overwrite the single (project, scene, profile, lang) row cleanly"
+    );
+
+    // 3. Regression (Finding #3): verify_visual on a failing manifest clears SCENE_PIXEL_PASS_TABLE
+    //    and never falls back to a stale AUDIT_CACHE_TABLE pass.
+    let m_dual = make_clean_scene(dir.path(), "dual_proj", "dual_scene", &bin, false);
+    let d1 = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![m_dual.clone()],
+            profile: VerifyProfile::Full,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(d1.passed);
+    assert!(!d1.cached_pixel_match);
+
+    let d2 = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![m_dual.clone()],
+            profile: VerifyProfile::Full,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(d2.passed);
+    assert!(d2.cached_pixel_match);
+
+    let m_dual_fail = make_clean_scene(dir.path(), "dual_proj", "dual_scene", &bin, true);
+    let d3 = verify_visual(
+        Some(&ledger),
+        &VerifyVisualParams {
+            targets: vec![m_dual_fail],
+            profile: VerifyProfile::Full,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!d3.passed);
+    assert!(!d3.cached_pixel_match);
+    assert_eq!(
+        ledger
+            .count_scene_pixel_pass_rows("dual_proj", "dual_scene")
+            .unwrap(),
+        0,
+        "failing manifest verify_visual MUST clear SCENE_PIXEL_PASS_TABLE"
+    );
+
+    // 4. Regression (Finding #5): HTML verify_visual cache hit MUST keep cached_pixel_match = false
+    if let Ok(real_browser) = av_cli::html_capture::resolve_headless_browser(None) {
+        let clean_html = dir.path().join("clean_html_cache.html");
+        std::fs::write(
+            &clean_html,
+            r#"<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{margin:0;padding:32px;background:#0f172a;color:#f8fafc;font:18px/1.5 sans-serif}.card{padding:20px;border:1px solid #334155;border-radius:8px;background:#1e293b}</style></head><body><div class="card">Clean UI card with crisp readable text</div></body></html>"#,
+        )
+        .unwrap();
+
+        let h1 = verify_visual(
+            Some(&ledger),
+            &VerifyVisualParams {
+                targets: vec![clean_html.clone()],
+                profile: VerifyProfile::Ui,
+                color_scheme: "dark".into(),
+                width: 800,
+                height: 600,
+                browser_bin: Some(real_browser.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(h1.passed, "clean HTML must pass: {h1:#?}");
+        assert_eq!(h1.cache_hits, 0);
+        assert!(!h1.cached_pixel_match);
+
+        let h2 = verify_visual(
+            Some(&ledger),
+            &VerifyVisualParams {
+                targets: vec![clean_html],
+                profile: VerifyProfile::Ui,
+                color_scheme: "dark".into(),
+                width: 800,
+                height: 600,
+                browser_bin: Some(real_browser),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(h2.passed);
+        assert_eq!(h2.cache_hits, 1, "HTML bundle cache must still hit");
+        assert!(
+            !h2.cached_pixel_match,
+            "HTML (non-pixel) target MUST NOT report cached_pixel_match=true"
+        );
+        assert!(
+            h2.to_compact_json().get("cached_pixel_match").is_none(),
+            "compact JSON for HTML must omit cached_pixel_match"
+        );
+    }
+}

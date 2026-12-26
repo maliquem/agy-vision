@@ -1,7 +1,8 @@
 use crate::audit::{
-    CaptureHtmlParams, CheckL10nParams, HtmlViewportVariant, PlanL10nParams, SetupOcrParams,
-    build_gallery, capture_html, check_dump, check_l10n_json, diff_golden, ocr_status_json,
-    plan_l10n, promote_golden, run_batch, run_scene, setup_ocr,
+    CaptureHtmlParams, CheckL10nParams, DEFAULT_EXEC_TIMEOUT, HtmlViewportVariant, PlanL10nParams,
+    RunSceneOptions, SetupOcrParams, build_gallery, capture_html, check_dump, check_l10n_json,
+    diff_golden, ocr_status_json, plan_l10n, promote_golden, run_batch_with_options,
+    run_scene_with_options, setup_ocr,
 };
 use crate::ledger::QaLedger;
 use crate::verify::{MaxTokensMode, VerifyProfile, VerifyVisualParams, verify_visual};
@@ -140,6 +141,8 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                     "browser_bin": { "type": "string" },
                     "target_lang": { "type": "string" },
                     "expected_text": { "type": "string" },
+                    "no_cache": { "type": "boolean" },
+                    "force": { "type": "boolean" },
                     "verbose": { "type": "boolean" }
                 },
                 "required": ["targets"]
@@ -170,6 +173,8 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                     "diag_out_dir": { "type": "string" },
                     "profile": { "type": "string", "enum": ["full", "visual", "audio", "l10n"] },
                     "exec_command": { "type": "array", "items": { "type": "string" } },
+                    "no_cache": { "type": "boolean" },
+                    "force": { "type": "boolean" },
                     "verbose": { "type": "boolean" }
                 },
                 "required": ["manifest_path"]
@@ -185,6 +190,8 @@ pub fn tool_definitions(profile: AuditProfile) -> Vec<Value> {
                     "manifests": { "type": "array", "items": { "type": "string" } },
                     "diag_out_dir": { "type": "string" },
                     "profile": { "type": "string", "enum": ["full", "visual", "audio", "l10n"] },
+                    "no_cache": { "type": "boolean" },
+                    "force": { "type": "boolean" },
                     "verbose": { "type": "boolean" }
                 },
                 "required": ["manifests"]
@@ -648,6 +655,14 @@ fn dispatch_tool(
                 browser_bin: opt_str(args, "browser_bin").map(PathBuf::from),
                 target_lang: opt_str(args, "target_lang").map(ToString::to_string),
                 expected_text: opt_str(args, "expected_text").map(ToString::to_string),
+                no_cache: args
+                    .get("no_cache")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                force: args
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             };
             let report = verify_visual(Some(&ledger), &params)?;
             let verbose = args.get("verbose").and_then(Value::as_bool).unwrap_or(false)
@@ -684,7 +699,25 @@ fn dispatch_tool(
                 None | Some(Value::Null) => None,
                 Some(_) => Some(parse_required_string_array(args, "exec_command", true)?),
             };
-            let report = run_scene(&ledger, manifest, diag, profile, exec_cmd.as_deref())?;
+            let opts = RunSceneOptions {
+                no_cache: args
+                    .get("no_cache")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                force: args
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let report = run_scene_with_options(
+                &ledger,
+                manifest,
+                diag,
+                profile,
+                exec_cmd.as_deref(),
+                DEFAULT_EXEC_TIMEOUT,
+                &opts,
+            )?;
             Ok(serde_json::to_value(report)?)
         }
         "av_run_batch" => {
@@ -695,7 +728,17 @@ fn dispatch_tool(
                 .collect();
             let diag = opt_str(args, "diag_out_dir").map(Path::new);
             let profile = parse_profile(args.get("profile"), default_profile)?;
-            let report = run_batch(&ledger, &manifests, diag, profile)?;
+            let opts = RunSceneOptions {
+                no_cache: args
+                    .get("no_cache")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                force: args
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let report = run_batch_with_options(&ledger, &manifests, diag, profile, &opts)?;
             Ok(serde_json::to_value(report)?)
         }
         "av_promote_golden" => {

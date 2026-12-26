@@ -1,4 +1,7 @@
-use crate::ledger::{GoldenRecord, QaLedger, SceneStatus, SuiteStatus};
+use crate::ledger::{
+    GoldenRecord, QaLedger, SCENE_PIXEL_PASS_SCHEMA_VERSION, ScenePixelPassRecord,
+    ScenePixelPassUpdate, SceneStatus, SuiteStatus,
+};
 use crate::{AuditProfile, CliError, Result};
 
 pub use crate::html_capture::{
@@ -13,7 +16,8 @@ pub use crate::verify::{
 use crate::verify::write_vision_autoqa_sidecar;
 use av_audio::{AudioAuditReport, audit_manifest_audio};
 use av_format::{
-    DumpManifest, MmapRqaBuffer, RqaSemantic, hash_file_blake3, resolve_binary_blake3,
+    Blake3Hasher, DumpManifest, FLAG_PREMULTIPLIED_ALPHA, FLAG_REVERSED_Z, FLAG_SRGB,
+    MmapRqaBuffer, RqaSemantic, hash_file_blake3, resolve_binary_blake3,
 };
 use av_l10n::{
     L10nAuditReport, L10nSamplingPlan, PaddleDynamicStatus, QuickL10nInput, audit_image_l10n,
@@ -113,6 +117,273 @@ pub fn recommend_model_for_l10n_report(rep: &L10nAuditReport) -> ModelRoutingHin
     recommend_model_for_failed_rules(&failed)
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunSceneOptions {
+    pub no_cache: bool,
+    pub force: bool,
+}
+
+impl RunSceneOptions {
+    #[inline]
+    pub fn bypass_cache(&self) -> bool {
+        self.no_cache || self.force
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScenePixelFingerprint {
+    pub final_buffer_blake3: Option<String>,
+    pub config_blake3: String,
+    pub target_lang: Option<String>,
+}
+
+/// Computes an exact pixel-content BLAKE3 digest for a `.png` or `.rqabuf` capture.
+///
+/// Hashes dimensions, pixel format, buffer semantic (`Final` vs `UiPlane` etc.), color/alpha/depth
+/// flags, scale/depth metadata, and every logical top-down pixel row trimmed to `width * bpp`
+/// (single contiguous slice hash when `TOP_LEFT_ORIGIN` and tightly packed; ignores PNG container
+/// compression/chunk differences and `.rqabuf` frame indices/row padding while invalidating on any
+/// 1-bit pixel or semantic change).
+pub fn compute_pixel_buffer_blake3(path: &Path) -> Result<String> {
+    let buf = MmapRqaBuffer::open(path)?;
+    let hdr = buf.header();
+    let row_bytes_len = (buf.width() as usize) * buf.pixel_format().bpp();
+    let relevant_flags = hdr.flags & (FLAG_SRGB | FLAG_PREMULTIPLIED_ALPHA | FLAG_REVERSED_Z);
+
+    let mut hasher = Blake3Hasher::new();
+    hasher.update(b"av-pixel-v2:");
+    hasher.update(&buf.width().to_le_bytes());
+    hasher.update(&buf.height().to_le_bytes());
+    hasher.update(&(hdr.pixel_format as u32).to_le_bytes());
+    hasher.update(&hdr.semantic.to_le_bytes());
+    hasher.update(&relevant_flags.to_le_bytes());
+    hasher.update(&hdr.scale_factor.to_bits().to_le_bytes());
+    hasher.update(&hdr.depth_near.to_bits().to_le_bytes());
+    hasher.update(&hdr.depth_far.to_bits().to_le_bytes());
+    if buf.is_top_left() && (hdr.row_pitch_bytes as usize) == row_bytes_len {
+        hasher.update(buf.payload());
+    } else {
+        for y in 0..buf.height() {
+            let row = buf.row_bytes(y);
+            hasher.update(&row[..row_bytes_len]);
+        }
+    }
+    Ok(hasher.finalize_hex())
+}
+
+/// Returns a deterministic BLAKE3 fingerprint of runtime PaddleOCR readiness
+/// (`probe_paddle_dynamic`) so installing/removing ONNX models, `onnxruntime.dll`, or CLI fallback
+/// invalidates cached L10N audit entries immediately.
+pub(crate) fn ocr_readiness_blake3(ocr_models_dir: Option<&Path>) -> String {
+    let status = probe_paddle_dynamic(ocr_models_dir);
+    let mut hasher = Blake3Hasher::new();
+    hasher.update(b"av-ocr-ready-v1:");
+    if let Ok(bytes) = serde_json::to_vec(&status) {
+        hasher.update(&bytes);
+    } else {
+        hasher.update(&[u8::from(status.ready), u8::from(status.ort_dll_valid)]);
+        hasher.update(status.mode.as_bytes());
+    }
+    hasher.finalize_hex()
+}
+
+fn hash_scene_finals(final_hashes: &[(u32, String)]) -> Option<String> {
+    if final_hashes.is_empty() {
+        None
+    } else if final_hashes.len() == 1 {
+        Some(final_hashes[0].1.clone())
+    } else {
+        let mut fh = Blake3Hasher::new();
+        fh.update(b"av-scene-finals-v2:");
+        for (frame_idx, h) in final_hashes {
+            fh.update(&frame_idx.to_le_bytes());
+            fh.update(b":");
+            fh.update(h.as_bytes());
+            fh.update(b"\n");
+        }
+        Some(fh.finalize_hex())
+    }
+}
+
+/// Lightweight helper hashing only `Final` buffers for stateless `check_dump` reporting.
+fn compute_scene_final_buffer_blake3(
+    manifest: &DumpManifest,
+    base_dir: &Path,
+) -> Result<Option<String>> {
+    let mut final_hashes: Vec<(u32, String)> = Vec::new();
+    for frame in &manifest.frames {
+        let mut pairs = frame.buffers.iter_pairs();
+        pairs.sort();
+        for (sem_name, rel_path) in pairs {
+            if RqaSemantic::parse_name(&sem_name) == Some(RqaSemantic::Final) {
+                let abs = av_format::resolve_relative(base_dir, &rel_path);
+                final_hashes.push((frame.frame_index, compute_pixel_buffer_blake3(&abs)?));
+            }
+        }
+    }
+    Ok(hash_scene_finals(&final_hashes))
+}
+
+fn audit_profile_key(profile: AuditProfile) -> &'static str {
+    match profile {
+        AuditProfile::Full => "full",
+        AuditProfile::Visual => "visual",
+        AuditProfile::Audio => "audio",
+        AuditProfile::L10n => "l10n",
+    }
+}
+
+/// Computes the per-scene `final_buffer_blake3` and non-final `config_blake3` for delta skipping.
+///
+/// Deliberately excludes `binary_path` and `binary_blake3` so bit-identical pixels across rebuilds
+/// can hit the deterministic PASS cache while any 1-bit pixel change, auxiliary buffer change
+/// (including `UiPlane`/`ScenePostFx` read by both video and L10N rules), audio WAV change
+/// (read by both audio and L10N FMV sync rules), OCR readiness change, telemetry change, or
+/// profile/language/L10N config change immediately invalidates it.
+pub fn compute_scene_pixel_fingerprint(
+    manifest: &DumpManifest,
+    base_dir: &Path,
+    profile: AuditProfile,
+) -> Result<ScenePixelFingerprint> {
+    let mut final_hashes: Vec<(u32, String)> = Vec::new();
+    let mut aux_buffers: Vec<(u32, String, String, PathBuf)> = Vec::new();
+
+    for frame in &manifest.frames {
+        let mut pairs = frame.buffers.iter_pairs();
+        pairs.sort();
+        for (sem_name, rel_path) in pairs {
+            let abs = av_format::resolve_relative(base_dir, &rel_path);
+            if RqaSemantic::parse_name(&sem_name) == Some(RqaSemantic::Final) {
+                let h = compute_pixel_buffer_blake3(&abs)?;
+                final_hashes.push((frame.frame_index, h));
+            } else {
+                aux_buffers.push((frame.frame_index, sem_name, rel_path, abs));
+            }
+        }
+    }
+
+    let final_buffer_blake3 = hash_scene_finals(&final_hashes);
+
+    let mut cfg = Blake3Hasher::new();
+    cfg.update(b"av-scene-cfg-v2:");
+    cfg.update(audit_profile_key(profile).as_bytes());
+    cfg.update(b"\nstatic:");
+    cfg.update(&[u8::from(manifest.scene_static)]);
+    cfg.update(b"\nbackend:");
+    cfg.update(manifest.backend.as_bytes());
+    cfg.update(b"\nfg:");
+    for pass in &manifest.frame_graph_order {
+        cfg.update(pass.as_bytes());
+        cfg.update(b",");
+    }
+    cfg.update(b"\ntel:");
+    cfg.update(&manifest.telemetry.validation_errors.to_le_bytes());
+    cfg.update(&manifest.telemetry.nan_vertex_rejections.to_le_bytes());
+    cfg.update(&manifest.telemetry.audio_ring_underruns.to_le_bytes());
+
+    // Both video and L10N audits read auxiliary planes (e.g., UiPlane / ScenePostFx)
+    if profile.run_video() || profile.run_l10n() {
+        aux_buffers.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (frame_idx, sem_name, _rel, abs) in &aux_buffers {
+            cfg.update(b"\naux:");
+            cfg.update(&frame_idx.to_le_bytes());
+            cfg.update(b":");
+            cfg.update(sem_name.as_bytes());
+            cfg.update(b":");
+            if abs.is_file() {
+                let h = compute_pixel_buffer_blake3(abs)?;
+                cfg.update(h.as_bytes());
+            } else {
+                cfg.update(b"MISSING");
+            }
+        }
+    }
+
+    // Both audio audits and L10N FMV sync rules read `audio.wav_path`
+    if profile.run_audio() || profile.run_l10n() {
+        cfg.update(b"\naudio:");
+        if let Some(wav) = manifest.resolve_audio_wav(base_dir) {
+            if wav.is_file() {
+                cfg.update(hash_file_blake3(&wav)?.as_bytes());
+            } else {
+                cfg.update(b"MISSING_WAV");
+            }
+        }
+        if profile.run_audio() {
+            cfg.update(b":");
+            if let Some(ref_wav) = manifest.resolve_reference_wav(base_dir) {
+                if ref_wav.is_file() {
+                    cfg.update(hash_file_blake3(&ref_wav)?.as_bytes());
+                } else {
+                    cfg.update(b"MISSING_REF");
+                }
+            }
+        }
+    }
+
+    let target_lang = if profile.run_l10n() {
+        manifest
+            .l10n
+            .as_ref()
+            .and_then(|l| l.target_lang.clone())
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+
+    if profile.run_l10n() {
+        cfg.update(b"\nl10n:");
+        if let Some(ref l10n) = manifest.l10n {
+            if let Ok(spec_json) = serde_json::to_vec(l10n) {
+                cfg.update(&spec_json);
+            }
+            if l10n.enable_paddle_ocr {
+                let ocr_dir = l10n.resolve_ocr_models_dir(base_dir);
+                cfg.update(b"\nocr_ready:");
+                cfg.update(ocr_readiness_blake3(ocr_dir.as_deref()).as_bytes());
+            }
+            for opt_path in [
+                l10n.resolve_prepared_json(base_dir),
+                l10n.resolve_report_json(base_dir),
+                l10n.resolve_font_atlas(base_dir),
+                l10n.resolve_font_widths(base_dir),
+                l10n.resolve_reference_untranslated(base_dir),
+                l10n.resolve_fmv_manifest(base_dir),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                cfg.update(b"\nl10n_file:");
+                if opt_path.is_file() {
+                    cfg.update(hash_file_blake3(&opt_path)?.as_bytes());
+                } else {
+                    cfg.update(b"MISSING");
+                }
+            }
+            for sheet in l10n.resolve_source_glyph_sheets(base_dir) {
+                cfg.update(b"\nl10n_sheet:");
+                if sheet.is_file() {
+                    cfg.update(hash_file_blake3(&sheet)?.as_bytes());
+                } else {
+                    cfg.update(b"MISSING");
+                }
+            }
+        } else {
+            cfg.update(b"NONE");
+        }
+    }
+
+    Ok(ScenePixelFingerprint {
+        final_buffer_blake3,
+        config_blake3: cfg.finalize_hex(),
+        target_lang,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DumpAuditReport {
     pub project_id: String,
@@ -122,6 +393,10 @@ pub struct DumpAuditReport {
     pub manifest_path: PathBuf,
     pub profile: AuditProfile,
     pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_buffer_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached_pixel_match: bool,
     pub video: Option<VideoAuditReport>,
     pub audio: Option<AudioAuditReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,6 +412,8 @@ pub struct BatchAuditReport {
     pub total: usize,
     pub passed_count: usize,
     pub failed_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub cached_pixel_matches: usize,
     pub scenes: Vec<DumpAuditReport>,
     pub recommended_model: ModelRoutingHint,
 }
@@ -159,34 +436,29 @@ pub fn resolve_manifest_path(path: &Path) -> PathBuf {
     }
 }
 
-pub fn check_dump(
-    manifest_or_dir: &Path,
+pub(crate) fn check_dump_loaded(
+    manifest_path: PathBuf,
+    base_dir: &Path,
+    manifest: DumpManifest,
+    resolved_bin_path: Option<PathBuf>,
+    binary_blake3: String,
     diag_out_dir: Option<&Path>,
     profile: AuditProfile,
+    precomputed_final_hash: Option<String>,
 ) -> Result<DumpAuditReport> {
     let t0 = Instant::now();
-    let manifest_path = resolve_manifest_path(manifest_or_dir);
-    let base_dir = manifest_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
     let diag_dir = diag_out_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| base_dir.clone());
-
-    let manifest = DumpManifest::from_file(&manifest_path)?;
-    let resolved_bin_path = manifest.resolve_binary_path(&base_dir);
-    let binary_blake3 =
-        resolve_binary_blake3(resolved_bin_path.as_deref(), manifest.binary_blake3.as_deref())?;
+        .unwrap_or_else(|| base_dir.to_path_buf());
 
     let video = if profile.run_video() {
-        Some(audit_manifest(&manifest, &base_dir, &diag_dir)?)
+        Some(audit_manifest(&manifest, base_dir, &diag_dir)?)
     } else {
         None
     };
 
     let audio = if profile.run_audio() {
-        audit_manifest_audio(&manifest, &base_dir)?
+        audit_manifest_audio(&manifest, base_dir)?
     } else {
         None
     };
@@ -198,9 +470,9 @@ pub fn check_dump(
                 manifest_path.display()
             )));
         }
-        Some(audit_manifest_l10n(&manifest, &base_dir, &diag_dir)?)
+        Some(audit_manifest_l10n(&manifest, base_dir, &diag_dir)?)
     } else if profile.run_l10n() && manifest.l10n.is_some() {
-        Some(audit_manifest_l10n(&manifest, &base_dir, &diag_dir)?)
+        Some(audit_manifest_l10n(&manifest, base_dir, &diag_dir)?)
     } else {
         None
     };
@@ -252,6 +524,11 @@ pub fn check_dump(
         1200,
     );
 
+    let final_buffer_blake3 = match precomputed_final_hash {
+        Some(h) => Some(h),
+        None => compute_scene_final_buffer_blake3(&manifest, base_dir).ok().flatten(),
+    };
+
     Ok(DumpAuditReport {
         project_id: manifest.project_id,
         scene_id: manifest.scene_id,
@@ -260,6 +537,8 @@ pub fn check_dump(
         manifest_path,
         profile,
         passed,
+        final_buffer_blake3,
+        cached_pixel_match: false,
         video,
         audio,
         l10n,
@@ -267,6 +546,32 @@ pub fn check_dump(
         diagnostics,
         recommended_model,
     })
+}
+
+pub fn check_dump(
+    manifest_or_dir: &Path,
+    diag_out_dir: Option<&Path>,
+    profile: AuditProfile,
+) -> Result<DumpAuditReport> {
+    let manifest_path = resolve_manifest_path(manifest_or_dir);
+    let base_dir = manifest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let manifest = DumpManifest::from_file(&manifest_path)?;
+    let resolved_bin_path = manifest.resolve_binary_path(&base_dir);
+    let binary_blake3 =
+        resolve_binary_blake3(resolved_bin_path.as_deref(), manifest.binary_blake3.as_deref())?;
+    check_dump_loaded(
+        manifest_path,
+        &base_dir,
+        manifest,
+        resolved_bin_path,
+        binary_blake3,
+        diag_out_dir,
+        profile,
+        None,
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -675,13 +980,14 @@ pub fn run_scene(
     profile: AuditProfile,
     exec_command: Option<&[String]>,
 ) -> Result<DumpAuditReport> {
-    run_scene_with_timeout(
+    run_scene_with_options(
         ledger,
         manifest_or_dir,
         diag_out_dir,
         profile,
         exec_command,
         DEFAULT_EXEC_TIMEOUT,
+        &RunSceneOptions::default(),
     )
 }
 
@@ -693,11 +999,152 @@ pub fn run_scene_with_timeout(
     exec_command: Option<&[String]>,
     timeout: Duration,
 ) -> Result<DumpAuditReport> {
+    run_scene_with_options(
+        ledger,
+        manifest_or_dir,
+        diag_out_dir,
+        profile,
+        exec_command,
+        timeout,
+        &RunSceneOptions::default(),
+    )
+}
+
+pub fn run_scene_with_options(
+    ledger: &QaLedger,
+    manifest_or_dir: &Path,
+    diag_out_dir: Option<&Path>,
+    profile: AuditProfile,
+    exec_command: Option<&[String]>,
+    timeout: Duration,
+    options: &RunSceneOptions,
+) -> Result<DumpAuditReport> {
+    let t0 = Instant::now();
     if let Some(cmd) = exec_command {
         execute_subprocess(cmd, timeout)?;
     }
 
-    let report = check_dump(manifest_or_dir, diag_out_dir, profile)?;
+    let manifest_path = resolve_manifest_path(manifest_or_dir);
+    let base_dir = manifest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let manifest = DumpManifest::from_file(&manifest_path)?;
+    if profile == AuditProfile::L10n && manifest.l10n.is_none() {
+        return Err(CliError::InvalidArgument(format!(
+            "manifest '{}' has no 'l10n' section (required for --profile l10n)",
+            manifest_path.display()
+        )));
+    }
+    let resolved_bin_path = manifest.resolve_binary_path(&base_dir);
+    let binary_blake3 =
+        resolve_binary_blake3(resolved_bin_path.as_deref(), manifest.binary_blake3.as_deref())?;
+    let bin_path_str = resolved_bin_path
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+
+    let prof_key = audit_profile_key(profile);
+    let target_lang = if profile.run_l10n() {
+        manifest
+            .l10n
+            .as_ref()
+            .and_then(|l| l.target_lang.clone())
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+
+    // Skip pre-lookup full-frame hashing when cache is explicitly bypassed (--no-cache / --force).
+    let mut fp = if !options.bypass_cache() && profile != AuditProfile::Audio {
+        compute_scene_pixel_fingerprint(&manifest, &base_dir, profile).ok()
+    } else {
+        None
+    };
+
+    if !options.bypass_cache()
+        && profile != AuditProfile::Audio
+        && let Some(ref fp_val) = fp
+        && let Some(ref final_hash) = fp_val.final_buffer_blake3
+        && ledger
+            .match_scene_pixel_pass(
+                &manifest.project_id,
+                &manifest.scene_id,
+                prof_key,
+                fp_val.target_lang.as_deref(),
+                &fp_val.config_blake3,
+                final_hash,
+            )?
+            .is_some()
+    {
+        let short_px: String = final_hash.chars().take(12).collect();
+        let summary = format!("PASSED (cached_pixel_match, {profile:?}, pixels={short_px})");
+        let manifest_str = manifest_path.to_string_lossy().into_owned();
+        ledger.record_scene_result(
+            &manifest.project_id,
+            &binary_blake3,
+            bin_path_str.as_deref(),
+            &manifest.scene_id,
+            true,
+            Some(&manifest_str),
+            summary,
+            Vec::new(),
+            Vec::new(),
+        )?;
+
+        write_vision_autoqa_sidecar(
+            "run-scene",
+            prof_key,
+            std::slice::from_ref(&manifest_path),
+            "PASS",
+            true,
+            0,
+            "",
+            None,
+            1,
+            1,
+            t0.elapsed().as_secs_f64() * 1000.0,
+            true,
+            1800,
+        );
+
+        return Ok(DumpAuditReport {
+            project_id: manifest.project_id,
+            scene_id: manifest.scene_id,
+            binary_blake3,
+            binary_path: bin_path_str,
+            manifest_path,
+            profile,
+            passed: true,
+            final_buffer_blake3: Some(final_hash.clone()),
+            cached_pixel_match: true,
+            video: None,
+            audio: None,
+            l10n: None,
+            failed_rules: Vec::new(),
+            diagnostics: Vec::new(),
+            recommended_model: recommend_model_for_failed_rules(&[]),
+        });
+    }
+
+    // Compute fresh fingerprint on bypass+pass only after check_dump_loaded; reuse precomputed
+    // manifest, binary hash, and final buffer hash to avoid redundant parsing/hashing.
+    let manifest_for_fp = if options.bypass_cache() && profile != AuditProfile::Audio {
+        Some(manifest.clone())
+    } else {
+        None
+    };
+    let precomputed_final = fp.as_ref().and_then(|f| f.final_buffer_blake3.clone());
+    let mut report = check_dump_loaded(
+        manifest_path,
+        &base_dir,
+        manifest,
+        resolved_bin_path,
+        binary_blake3,
+        diag_out_dir,
+        profile,
+        precomputed_final,
+    )?;
+
     let summary = if report.passed {
         format!("PASSED ({:?})", report.profile)
     } else {
@@ -710,7 +1157,45 @@ pub fn run_scene_with_timeout(
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
-    ledger.record_scene_result(
+    if report.passed && fp.is_none() && profile != AuditProfile::Audio
+        && let Some(ref m_fp) = manifest_for_fp
+    {
+        fp = compute_scene_pixel_fingerprint(m_fp, &base_dir, profile).ok();
+    }
+
+    let pixel_update = if profile == AuditProfile::Audio {
+        ScenePixelPassUpdate::None
+    } else if report.passed {
+        if let Some(ref fp_val) = fp
+            && let Some(ref final_hash) = fp_val.final_buffer_blake3
+        {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            report.final_buffer_blake3 = Some(final_hash.clone());
+            ScenePixelPassUpdate::Put(ScenePixelPassRecord {
+                schema_version: SCENE_PIXEL_PASS_SCHEMA_VERSION,
+                project_id: report.project_id.clone(),
+                scene_id: report.scene_id.clone(),
+                profile: prof_key.to_string(),
+                target_lang: fp_val.target_lang.clone(),
+                config_blake3: fp_val.config_blake3.clone(),
+                final_buffer_blake3: final_hash.clone(),
+                source_binary_blake3: report.binary_blake3.clone(),
+                passed_at_epoch_s: ts,
+            })
+        } else {
+            ScenePixelPassUpdate::None
+        }
+    } else {
+        ScenePixelPassUpdate::Clear {
+            profile: prof_key.to_string(),
+            target_lang,
+        }
+    };
+
+    ledger.record_scene_result_with_pixel_pass(
         &report.project_id,
         &report.binary_blake3,
         report.binary_path.as_deref(),
@@ -720,7 +1205,9 @@ pub fn run_scene_with_timeout(
         summary,
         report.failed_rules.clone(),
         diag_strings,
+        pixel_update,
     )?;
+    report.cached_pixel_match = false;
 
     Ok(report)
 }
@@ -730,6 +1217,22 @@ pub fn run_batch(
     manifests: &[PathBuf],
     diag_out_dir: Option<&Path>,
     profile: AuditProfile,
+) -> Result<BatchAuditReport> {
+    run_batch_with_options(
+        ledger,
+        manifests,
+        diag_out_dir,
+        profile,
+        &RunSceneOptions::default(),
+    )
+}
+
+pub fn run_batch_with_options(
+    ledger: &QaLedger,
+    manifests: &[PathBuf],
+    diag_out_dir: Option<&Path>,
+    profile: AuditProfile,
+    options: &RunSceneOptions,
 ) -> Result<BatchAuditReport> {
     // Pre-register all discovered scenes so an interruption still leaves unrun scenes Pending
     for path in manifests {
@@ -749,11 +1252,20 @@ pub fn run_batch(
 
     let mut scenes = Vec::with_capacity(manifests.len());
     for path in manifests {
-        scenes.push(run_scene(ledger, path, diag_out_dir, profile, None)?);
+        scenes.push(run_scene_with_options(
+            ledger,
+            path,
+            diag_out_dir,
+            profile,
+            None,
+            DEFAULT_EXEC_TIMEOUT,
+            options,
+        )?);
     }
 
     let passed_count = scenes.iter().filter(|s| s.passed).count();
     let failed_count = scenes.len() - passed_count;
+    let cached_pixel_matches = scenes.iter().filter(|s| s.cached_pixel_match).count();
     let all_failed_rules: Vec<String> = scenes
         .iter()
         .flat_map(|s| s.failed_rules.iter().cloned())
@@ -764,6 +1276,7 @@ pub fn run_batch(
         total: scenes.len(),
         passed_count,
         failed_count,
+        cached_pixel_matches,
         scenes,
         recommended_model,
     })
