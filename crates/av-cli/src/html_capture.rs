@@ -611,48 +611,82 @@ struct RawDomProbePayload {
     defects: Vec<DomDefect>,
 }
 
-fn write_dom_probe_wrapper(dir: &Path, target_uri: &str) -> Result<String> {
-    let escaped = html_attr_escape(target_uri);
-    let wrapper_html = format!(
-        r##"<!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"></head>
-<body style="margin:0;padding:0;overflow:hidden;background:transparent">
-<iframe id="av_frame" src="{escaped}" style="position:fixed;inset:0;width:100vw;height:100vh;border:0;margin:0;padding:0"></iframe>
+fn inject_head_base_and_script(raw_html: &str, base_href: &str, probe_script: &str) -> String {
+    let lower = raw_html.to_ascii_lowercase();
+    let has_base = lower.contains("<base ") || lower.contains("<base>");
+    let base_tag = if has_base {
+        String::new()
+    } else {
+        format!("<base href=\"{}\">", html_attr_escape(base_href))
+    };
+
+    let mut with_base = if base_tag.is_empty() {
+        raw_html.to_string()
+    } else if let Some(head_start) = lower.find("<head")
+        && let Some(rel_gt) = raw_html[head_start..].find('>')
+    {
+        let insert_at = head_start + rel_gt + 1;
+        let mut s = String::with_capacity(raw_html.len() + base_tag.len());
+        s.push_str(&raw_html[..insert_at]);
+        s.push_str(&base_tag);
+        s.push_str(&raw_html[insert_at..]);
+        s
+    } else {
+        format!("<head>{base_tag}</head>{raw_html}")
+    };
+
+    let lower2 = with_base.to_ascii_lowercase();
+    if let Some(body_end) = lower2.rfind("</body>") {
+        with_base.insert_str(body_end, probe_script);
+        with_base
+    } else {
+        with_base.push_str(probe_script);
+        with_base
+    }
+}
+
+fn write_dom_probe_copy(
+    dir: &Path,
+    html_path: &Path,
+    orig_base_uri: &str,
+    query: Option<&str>,
+) -> Result<String> {
+    let raw_bytes = std::fs::read(html_path)?;
+    let raw_html = String::from_utf8_lossy(&raw_bytes);
+    let probe_script = r##"
 <script>
-(function() {{
-  function sel(el) {{
+(function() {
+  function sel(el) {
     if (!el || !el.tagName) return "";
     var s = el.tagName.toLowerCase();
     if (el.id) s += "#" + el.id;
-    else if (typeof el.className === "string" && el.className.trim()) {{
+    else if (typeof el.className === "string" && el.className.trim()) {
       var parts = el.className.trim().split(/\s+/).slice(0, 2);
       if (parts.length) s += "." + parts.join(".");
-    }}
+    }
     return s.slice(0, 48);
-  }}
-  function rectArr(r) {{
+  }
+  function rectArr(r) {
     return [Math.max(0, Math.round(r.left)), Math.max(0, Math.round(r.top)), Math.max(1, Math.round(r.width)), Math.max(1, Math.round(r.height))];
-  }}
-  function isVisible(el, win) {{
+  }
+  function isVisible(el, win) {
     if (!el || el.nodeType !== 1) return false;
     var cs = win.getComputedStyle(el);
     if (!cs || cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0.01) return false;
     var r = el.getBoundingClientRect();
     return r.width >= 4 && r.height >= 4;
-  }}
-  function hasDirectText(el) {{
-    for (var i = 0; i < el.childNodes.length; i++) {{
+  }
+  function hasDirectText(el) {
+    for (var i = 0; i < el.childNodes.length; i++) {
       var n = el.childNodes[i];
       if (n.nodeType === 3 && n.textContent && n.textContent.trim().length > 0) return true;
-    }}
+    }
     return false;
-  }}
-  function runProbe() {{
-    var frame = document.getElementById("av_frame");
-    var d = frame && frame.contentDocument;
-    var win = d && d.defaultView;
-    var out = {{
+  }
+  function runProbe() {
+    var d = document;
+    var win = window;
+    var out = {
       ok: !!(d && win && d.documentElement),
       client_width: 0,
       scroll_width: 0,
@@ -664,8 +698,8 @@ fn write_dom_probe_wrapper(dir: &Path, target_uri: &str) -> Result<String> {
       overlap_count: 0,
       alignment_drift_count: 0,
       defects: []
-    }};
-    if (out.ok) {{
+    };
+    if (out.ok) {
       var docEl = d.documentElement;
       var cw = docEl.clientWidth || 0;
       var sw = Math.max(docEl.scrollWidth || 0, d.body ? (d.body.scrollWidth || 0) : 0);
@@ -676,9 +710,9 @@ fn write_dom_probe_wrapper(dir: &Path, target_uri: &str) -> Result<String> {
       out.client_height = ch;
       out.scroll_height = sh;
 
-      if (cw > 0 && sw > cw + 2) {{
+      if (cw > 0 && sw > cw + 2) {
         var diff = sw - cw;
-        out.defects.push({{
+        out.defects.push({
           rule_id: "UI_DOM_OVERFLOW",
           message: "Horizontal overflow: scrollWidth " + sw + "px > clientWidth " + cw + "px",
           bbox: [0, 0, cw, ch],
@@ -686,19 +720,19 @@ fn write_dom_probe_wrapper(dir: &Path, target_uri: &str) -> Result<String> {
           metric: diff,
           threshold: 2.0,
           fix_hint: "Fix wide fixed-width elements or add flex-wrap/min-width:0 (+" + diff + "px)."
-        }});
-      }}
+        });
+      }
 
       var imgs = d.images || [];
-      for (var i = 0; i < imgs.length; i++) {{
+      for (var i = 0; i < imgs.length; i++) {
         var img = imgs[i];
         var ics = win.getComputedStyle(img);
         if (!ics || ics.display === "none" || ics.visibility === "hidden") continue;
         var src = img.getAttribute("src") || "";
-        if (src && img.complete && img.naturalWidth === 0) {{
+        if (src && img.complete && img.naturalWidth === 0) {
           out.broken_images++;
-          if (out.broken_images <= 5) {{
-            out.defects.push({{
+          if (out.broken_images <= 5) {
+            out.defects.push({
               rule_id: "UI_DOM_BROKEN_IMAGE",
               message: "Broken image failed to load: " + src.slice(0, 60),
               bbox: rectArr(img.getBoundingClientRect()),
@@ -706,17 +740,17 @@ fn write_dom_probe_wrapper(dir: &Path, target_uri: &str) -> Result<String> {
               metric: 0.0,
               threshold: 1.0,
               fix_hint: "Fix broken <img> src path or missing image asset."
-            }});
-          }}
-        }}
-      }}
+            });
+          }
+        }
+      }
 
-      if (d.fonts && typeof d.fonts.forEach === "function") {{
-        d.fonts.forEach(function(face) {{
-          if (face.status === "error") {{
+      if (d.fonts && typeof d.fonts.forEach === "function") {
+        d.fonts.forEach(function(face) {
+          if (face.status === "error") {
             out.font_errors++;
-            if (out.font_errors <= 5) {{
-              out.defects.push({{
+            if (out.font_errors <= 5) {
+              out.defects.push({
                 rule_id: "UI_DOM_FONT_FALLBACK",
                 message: "Webfont failed to load: " + (face.family || "unknown"),
                 bbox: null,
@@ -724,15 +758,15 @@ fn write_dom_probe_wrapper(dir: &Path, target_uri: &str) -> Result<String> {
                 metric: 1.0,
                 threshold: 0.0,
                 fix_hint: "Fix @font-face src URL/format or bundle local fallback."
-              }});
-            }}
-          }}
-        }});
-      }}
+              });
+            }
+          }
+        });
+      }
 
       var allEls = d.body ? d.body.querySelectorAll("*") : [];
       var interactiveOrLeaf = [];
-      for (var j = 0; j < allEls.length; j++) {{
+      for (var j = 0; j < allEls.length; j++) {
         var el = allEls[j];
         var tag = el.tagName;
         if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "SVG" || tag === "PATH") continue;
@@ -740,14 +774,14 @@ fn write_dom_probe_wrapper(dir: &Path, target_uri: &str) -> Result<String> {
         var cs = win.getComputedStyle(el);
         var r = el.getBoundingClientRect();
         var direct = hasDirectText(el);
-        if (direct && el.textContent.trim().length > 0) {{
+        if (direct && el.textContent.trim().length > 0) {
           var clipX = (cs.overflowX === "hidden" || cs.overflowX === "clip") && (el.scrollWidth > el.clientWidth + 2);
           var clipY = (cs.overflowY === "hidden" || cs.overflowY === "clip") && (el.scrollHeight > el.clientHeight + 2);
-          if (clipX || clipY) {{
+          if (clipX || clipY) {
             out.clipped_text_count++;
-            if (out.clipped_text_count <= 5) {{
+            if (out.clipped_text_count <= 5) {
               var overPx = Math.max(el.scrollWidth - el.clientWidth, el.scrollHeight - el.clientHeight);
-              out.defects.push({{
+              out.defects.push({
                 rule_id: "UI_DOM_CLIPPED_TEXT",
                 message: "Clipped text in " + sel(el) + " (overflow +" + overPx + "px)",
                 bbox: rectArr(r),
@@ -755,29 +789,29 @@ fn write_dom_probe_wrapper(dir: &Path, target_uri: &str) -> Result<String> {
                 metric: overPx,
                 threshold: 2.0,
                 fix_hint: "Widen container, enable wrap, or shorten text in " + sel(el) + "."
-              }});
-            }}
-          }}
-        }}
+              });
+            }
+          }
+        }
 
         var isInteractive = el.matches("button,a[href],input:not([type=hidden]),select,textarea,[role=button],[role=tab]");
-        if ((isInteractive || (direct && el.children.length === 0)) && cs.pointerEvents !== "none" && interactiveOrLeaf.length < 180) {{
-          interactiveOrLeaf.push({{ el: el, r: r, s: sel(el) }});
-        }}
+        if ((isInteractive || (direct && el.children.length === 0)) && cs.pointerEvents !== "none" && interactiveOrLeaf.length < 180) {
+          interactiveOrLeaf.push({ el: el, r: r, s: sel(el) });
+        }
 
-        if ((cs.display === "flex" || cs.display === "inline-flex" || cs.display === "grid" || cs.display === "inline-grid") && el.children.length >= 2) {{
+        if ((cs.display === "flex" || cs.display === "inline-flex" || cs.display === "grid" || cs.display === "inline-grid") && el.children.length >= 2) {
           if (cs.display.indexOf("flex") >= 0 && cs.flexDirection && cs.flexDirection.indexOf("column") >= 0) continue;
           var visKids = [];
-          for (var k = 0; k < el.children.length; k++) {{
+          for (var k = 0; k < el.children.length; k++) {
             var kc = el.children[k];
             if (!isVisible(kc, win)) continue;
             var kcs = win.getComputedStyle(kc);
             if (kcs.position === "absolute" || kcs.position === "fixed") continue;
-            visKids.push({{ el: kc, r: kc.getBoundingClientRect(), cs: kcs }});
-          }}
-          if (visKids.length >= 2) {{
+            visKids.push({ el: kc, r: kc.getBoundingClientRect(), cs: kcs });
+          }
+          if (visKids.length >= 2) {
             var align = cs.alignItems || "";
-            for (var a = 0; a < visKids.length - 1; a++) {{
+            for (var a = 0; a < visKids.length - 1; a++) {
               var k1 = visKids[a];
               var k2 = visKids[a + 1];
               var ovY = Math.min(k1.r.bottom, k2.r.bottom) - Math.max(k1.r.top, k2.r.top);
@@ -785,17 +819,17 @@ fn write_dom_probe_wrapper(dir: &Path, target_uri: &str) -> Result<String> {
               if (minH <= 0 || ovY < minH * 0.5) continue;
               if (k1.cs.alignSelf !== "auto" || k2.cs.alignSelf !== "auto") continue;
               var drift = 0;
-              if (align === "center") {{
+              if (align === "center") {
                 var cy1 = k1.r.top + k1.r.height / 2;
                 var cy2 = k2.r.top + k2.r.height / 2;
                 drift = Math.abs(cy1 - cy2);
-              }} else if (Math.abs(k1.r.height - k2.r.height) <= 2) {{
+              } else if (Math.abs(k1.r.height - k2.r.height) <= 2) {
                 drift = Math.abs(k1.r.top - k2.r.top);
-              }}
-              if (drift >= 2 && drift <= 8) {{
+              }
+              if (drift >= 2 && drift <= 8) {
                 out.alignment_drift_count++;
-                if (out.alignment_drift_count <= 4) {{
-                  out.defects.push({{
+                if (out.alignment_drift_count <= 4) {
+                  out.defects.push({
                     rule_id: "UI_DOM_ALIGNMENT_DRIFT",
                     message: "Sibling alignment drift of " + Math.round(drift) + "px in " + sel(el),
                     bbox: rectArr(el.getBoundingClientRect()),
@@ -803,28 +837,28 @@ fn write_dom_probe_wrapper(dir: &Path, target_uri: &str) -> Result<String> {
                     metric: drift,
                     threshold: 1.5,
                     fix_hint: "Align flex/grid row items in " + sel(el) + " (align-items/line-height)."
-                  }});
-                }}
+                  });
+                }
                 break;
-              }}
-            }}
-          }}
-        }}
-      }}
+              }
+            }
+          }
+        }
+      }
 
-      for (var p = 0; p < interactiveOrLeaf.length; p++) {{
+      for (var p = 0; p < interactiveOrLeaf.length; p++) {
         var A = interactiveOrLeaf[p];
-        for (var q = p + 1; q < interactiveOrLeaf.length; q++) {{
+        for (var q = p + 1; q < interactiveOrLeaf.length; q++) {
           var B = interactiveOrLeaf[q];
           if (A.el.contains(B.el) || B.el.contains(A.el)) continue;
           var ix = Math.min(A.r.right, B.r.right) - Math.max(A.r.left, B.r.left);
           var iy = Math.min(A.r.bottom, B.r.bottom) - Math.max(A.r.top, B.r.top);
-          if (ix > 3 && iy > 3) {{
+          if (ix > 3 && iy > 3) {
             var minArea = Math.min(A.r.width * A.r.height, B.r.width * B.r.height);
-            if (minArea > 0 && (ix * iy) / minArea > 0.08) {{
+            if (minArea > 0 && (ix * iy) / minArea > 0.08) {
               out.overlap_count++;
-              if (out.overlap_count <= 5) {{
-                out.defects.push({{
+              if (out.overlap_count <= 5) {
+                out.defects.push({
                   rule_id: "UI_DOM_OVERLAP",
                   message: "Overlapping UI elements: " + A.s + " and " + B.s,
                   bbox: [
@@ -837,45 +871,40 @@ fn write_dom_probe_wrapper(dir: &Path, target_uri: &str) -> Result<String> {
                   metric: (ix * iy) / minArea,
                   threshold: 0.08,
                   fix_hint: "Separate overlapping elements (" + A.s + " / " + B.s + ")."
-                }});
-              }}
-            }}
-          }}
-        }}
-      }}
-    }}
+                });
+              }
+            }
+          }
+        }
+      }
+    }
 
     var node = document.getElementById("__av_dom_probe__");
-    if (!node) {{
+    if (!node) {
       node = document.createElement("script");
       node.id = "__av_dom_probe__";
       node.type = "application/json";
-      document.body.appendChild(node);
-    }}
+      (document.documentElement || document.body).appendChild(node);
+    }
     node.textContent = JSON.stringify(out).replace(/<\//g, "<\\/");
-  }}
+  }
 
-  var f = document.getElementById("av_frame");
-  function scheduleProbe() {{
+  function scheduleProbe() {
     runProbe();
-    if (typeof requestAnimationFrame === "function") {{
-      requestAnimationFrame(function() {{ setTimeout(runProbe, 80); }});
-    }}
-  }}
-  if (f) {{
-    f.addEventListener("load", scheduleProbe);
-    if (f.contentDocument && f.contentDocument.readyState === "complete") {{
-      scheduleProbe();
-    }}
-  }}
-}})();
-</script>
-</body>
-</html>"##
-    );
-    let wrapper_path = dir.join("av_dom_probe_wrapper.html");
-    std::fs::write(&wrapper_path, wrapper_html)?;
-    path_to_file_uri(&wrapper_path, None)
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(function() { setTimeout(runProbe, 80); });
+    }
+  }
+  window.addEventListener("load", scheduleProbe);
+  if (document.readyState === "complete") {
+    scheduleProbe();
+  }
+})();
+</script>"##;
+    let instrumented = inject_head_base_and_script(&raw_html, orig_base_uri, probe_script);
+    let probe_path = dir.join("av_dom_probe_page.html");
+    std::fs::write(&probe_path, instrumented)?;
+    path_to_file_uri(&probe_path, query)
 }
 
 fn parse_dom_probe_from_stdout(stdout: &str) -> Option<RawDomProbePayload> {
@@ -957,6 +986,9 @@ pub fn capture_html(params: &CaptureHtmlParams) -> Result<HtmlCaptureReport> {
 
     let browser_bin_ref = browser_bin.as_path();
     let out_dir_ref = out_dir.as_path();
+    let html_path_ref = params.html_path.as_path();
+    let orig_base_uri = path_to_file_uri(html_path_ref, None)?;
+    let orig_base_uri_ref = orig_base_uri.as_str();
     let results: Vec<Result<HtmlVariantResult>> = std::thread::scope(|s| {
         let handles: Vec<_> = prepared
             .into_iter()
@@ -967,7 +999,12 @@ pub fn capture_html(params: &CaptureHtmlParams) -> Result<HtmlCaptureReport> {
                         .tempdir()?;
 
                     let launch_uri = if params.check_dom {
-                        write_dom_probe_wrapper(user_data_dir.path(), &item.uri)?
+                        write_dom_probe_copy(
+                            user_data_dir.path(),
+                            html_path_ref,
+                            orig_base_uri_ref,
+                            item.variant.query.as_deref(),
+                        )?
                     } else {
                         item.uri.clone()
                     };

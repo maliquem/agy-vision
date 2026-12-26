@@ -177,11 +177,11 @@ enum Commands {
 
 #[derive(Debug, Args)]
 struct VerifyVisualArgs {
-    #[arg(long = "target", short = 't')]
+    #[arg(long = "target", alias = "targets", short = 't', num_args = 1..)]
     target_flags: Vec<PathBuf>,
     #[arg(value_name = "TARGETS")]
     positional_targets: Vec<PathBuf>,
-    #[arg(long = "before")]
+    #[arg(long = "before", alias = "before-targets", num_args = 1..)]
     before_targets: Vec<PathBuf>,
     #[arg(long, value_enum, default_value_t = VerifyProfile::Auto)]
     profile: VerifyProfile,

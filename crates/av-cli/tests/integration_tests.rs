@@ -1956,7 +1956,7 @@ fn verify_visual_cache_loop_fsm_diff_dom_and_mcp_token_budget() {
     assert!(!text_payload.contains('\n'));
     assert!(text_payload.len() <= 500);
 
-    // 7. CLI verify-visual + AGY_VISION_AUTOQA_DIR sidecar contract check
+    // 7. CLI verify-visual (--targets alias used by recomp-lab + positional) & AGY_VISION_AUTOQA_DIR sidecar
     let sidecar_dir = dir.path().join("autoqa_sidecar");
     let exe = env!("CARGO_BIN_EXE_agy-vision");
     let cli_out = Command::new(exe)
@@ -1965,13 +1965,14 @@ fn verify_visual_cache_loop_fsm_diff_dom_and_mcp_token_budget() {
             "verify-visual",
             "--ledger",
             ledger_path.to_str().unwrap(),
+            "--targets",
             clean_png.to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert!(
         cli_out.status.success(),
-        "CLI verify-visual failed: {}",
+        "CLI verify-visual --targets failed: {}",
         String::from_utf8_lossy(&cli_out.stderr)
     );
     let cli_json: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
@@ -1984,5 +1985,27 @@ fn verify_visual_cache_loop_fsm_diff_dom_and_mcp_token_budget() {
             .unwrap();
     assert_eq!(sidecar["verdict"], "PASS");
     assert_eq!(sidecar["cacheHit"], true);
+
+    // 8. Verify top-level DOM probe keeps window.parent === window & query string intact
+    if let Ok(real_browser) = av_cli::html_capture::resolve_headless_browser(None) {
+        let top_html = dir.path().join("top_level_check.html");
+        std::fs::write(
+            &top_html,
+            r#"<!DOCTYPE html><html><head><style>body{margin:0;background:#111;color:#eee;font:18px sans-serif}</style></head><body><div id="msg">init</div><script>if(window.parent===window && location.search.indexOf('theme=light')>=0){document.getElementById('msg').textContent='TOP_LEVEL_OK';}else{var b=document.createElement('img');b.src='missing_parent.png';document.body.appendChild(b);}</script></body></html>"#,
+        )
+        .unwrap();
+        let cap_top = av_cli::html_capture::capture_html(&av_cli::html_capture::CaptureHtmlParams {
+            html_path: top_html,
+            out_dir: Some(dir.path().join("top_out")),
+            width: 800,
+            height: 600,
+            color_scheme: "light".into(),
+            query: Some("theme=light".into()),
+            browser_bin: Some(real_browser),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cap_top.passed, "expected top-level window.parent===window & query check to pass: {cap_top:#?}");
+    }
     let _ = MaxTokensMode::Compact;
 }
