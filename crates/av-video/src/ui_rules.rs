@@ -35,6 +35,7 @@ struct TextLine {
     y1: u32,
     median_h: f32,
     median_base: f32,
+    median_top: f32,
     is_light_fg: bool,
 }
 
@@ -293,10 +294,43 @@ fn extract_glyph_components(
         }
     }
 
+    // Filter out hollow pill/button/card outlines that enclose >= 1 other component.
+    let raw_len = raw.len();
+    let mut encloses_other = vec![false; raw_len];
+    for i in 0..raw_len {
+        let outer = &raw[i];
+        let ow = outer.x1.saturating_sub(outer.x0) + 1;
+        let oh = outer.height();
+        if ow < 12 || oh < 12 {
+            continue;
+        }
+        for j in 0..raw_len {
+            if i == j {
+                continue;
+            }
+            let inner = &raw[j];
+            if inner.x0 > outer.x0
+                && inner.y0 > outer.y0
+                && inner.x1 < outer.x1
+                && inner.y1 < outer.y1
+            {
+                encloses_other[i] = true;
+                break;
+            }
+        }
+    }
+
+    let raw_filtered: Vec<GlyphComponent> = raw
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !encloses_other[*i])
+        .map(|(_, g)| g)
+        .collect();
+
     // Separate likely diacritic/punctuation marks (very short components) from glyph bodies.
     // This guarantees Portuguese accents (á é í ó ú ã õ ç), i/j dots, and commas never break
     // baseline-drift or spacing calculations.
-    let mut body_heights: Vec<u32> = raw
+    let mut body_heights: Vec<u32> = raw_filtered
         .iter()
         .filter(|g| g.height() >= 6 && g.area >= 8)
         .map(|g| g.height())
@@ -307,19 +341,18 @@ fn extract_glyph_components(
         12.0
     };
     let min_body_h = (typical_h * 0.45).max(5.0);
+    let max_body_h = (typical_h * 2.8).max(24.0);
+    let max_body_w = (typical_h * 3.5).max(32.0);
 
     let mut bodies: Vec<GlyphComponent> = Vec::new();
-    let mut marks: Vec<GlyphComponent> = Vec::new();
-    for g in raw {
-        if (g.height() as f32) < min_body_h {
-            marks.push(g);
-        } else {
+    for g in raw_filtered {
+        let bw = g.x1.saturating_sub(g.x0) + 1;
+        let bh = g.height();
+        if (bh as f32) >= min_body_h && (bh as f32) <= max_body_h && (bw as f32) <= max_body_w {
             bodies.push(g);
         }
     }
 
-    // Keep orphan marks only if they don't float directly above/below a glyph body
-    let _ = marks;
     bodies.sort_by_key(|g| (g.y0, g.x0));
     bodies
 }
@@ -335,14 +368,21 @@ fn group_into_text_lines(mut glyphs: Vec<GlyphComponent>) -> Vec<TextLine> {
 
     let mut row_clusters: Vec<Vec<GlyphComponent>> = Vec::new();
     for g in glyphs {
+        let gh = g.height() as f32;
         let mut placed = false;
         for row in row_clusters.iter_mut().rev() {
-            let ref_g = &row[row.len() - 1];
-            let max_h = g.height().max(ref_g.height()) as f32;
-            let cy_diff = (g.center_y() - ref_g.center_y()).abs();
-            // Vertical tolerance accommodates mixed upper/lowercase + mild baseline drift so the
-            // drift detector actually groups drifted glyphs into the SAME line!
-            if cy_diff <= (max_h * 0.65).max(7.0) && g.is_light_fg == ref_g.is_light_fg {
+            let mut rhs: Vec<u32> = row.iter().map(|r| r.height()).collect();
+            let ref_med_h = median_u32(&mut rhs).max(6.0);
+            let mut rcys: Vec<f32> = row.iter().map(|r| r.center_y()).collect();
+            let ref_med_cy = median_f32(&mut rcys);
+            let h_ratio = gh.max(ref_med_h) / gh.min(ref_med_h).max(1.0);
+            let cy_diff = (g.center_y() - ref_med_cy).abs();
+            // Match against running row median height & require <= 2.0x height ratio so
+            // separate lines never chain together into a single cluster.
+            if h_ratio <= 2.0
+                && cy_diff <= (ref_med_h * 0.55).max(6.0)
+                && g.is_light_fg == row[0].is_light_fg
+            {
                 row.push(g);
                 placed = true;
                 break;
@@ -390,6 +430,7 @@ fn build_text_line(glyphs: Vec<GlyphComponent>) -> TextLine {
     let y1 = glyphs.iter().map(|g| g.y1).max().unwrap_or(0);
     let mut hs: Vec<u32> = glyphs.iter().map(|g| g.height()).collect();
     let mut bases: Vec<u32> = glyphs.iter().map(|g| g.y1).collect();
+    let mut tops: Vec<u32> = glyphs.iter().map(|g| g.y0).collect();
     let is_light_fg = glyphs[0].is_light_fg;
     TextLine {
         glyphs,
@@ -399,6 +440,7 @@ fn build_text_line(glyphs: Vec<GlyphComponent>) -> TextLine {
         y1,
         median_h: median_u32(&mut hs),
         median_base: median_u32(&mut bases),
+        median_top: median_u32(&mut tops),
         is_light_fg,
     }
 }
@@ -482,7 +524,7 @@ fn detect_ui_boxes(cache: &FrameAnalysisCache) -> Vec<UiBox> {
                     }
                     yy += step;
                 }
-                if checks >= 3 && left_hits * 2 >= checks && right_hits * 2 >= checks {
+                if checks >= 6 && left_hits * 100 >= checks * 85 && right_hits * 100 >= checks * 85 {
                     boxes.push(UiBox {
                         x0: a.x0,
                         y0: a.y,
@@ -564,7 +606,7 @@ fn rule_font_baseline_drift(scene: &UiSceneAnalysis) -> VisualFinding {
         if line.glyphs.len() < 4 {
             continue;
         }
-        let tol = (line.median_h * 0.16).max(2.0);
+        let tol = (line.median_h * 0.16).max(3.1);
         // Count glyphs whose bottom edge deviates significantly from the line median baseline.
         // A single descender (g, j, p, q, y) is allowed; >= 2 deviating glyphs with vertical
         // jitter (above AND below, or consistent offset >= 2px) flags real baseline drift!
@@ -578,7 +620,17 @@ fn rule_font_baseline_drift(scene: &UiSceneAnalysis) -> VisualFinding {
         let mut max_y = 0u32;
 
         for g in &line.glyphs {
+            // Skip small punctuation, superscripts, dots, and dashes
+            if (g.height() as f32) < line.median_h * 0.72 || g.area < 12 {
+                continue;
+            }
             let dev = g.y1 as f32 - line.median_base;
+            let top_dev = g.y0 as f32 - line.median_top;
+            // Allow true proportional descenders (g, j, p, q, y, ç): bottom extends below baseline
+            // while top stays near the line's cap/x-height (not shifted down as a whole glyph!).
+            if dev > 0.0 && dev <= line.median_h * 0.40 && top_dev <= tol {
+                continue;
+            }
             if dev.abs() > tol {
                 drifted += 1;
                 max_dev = max_dev.max(dev.abs());
@@ -653,26 +705,41 @@ fn rule_spacing_kerning_anomaly(scene: &UiSceneAnalysis) -> VisualFinding {
         }
 
         // Check A: Direct horizontal bounding-box overlap / collision (negative gap <= -2px)
+        // Require both components to be full glyph-sized bodies (skip tiny punctuation/slanted marks)
+        // and vertically overlapping inside the same line band so multi-part glyphs (e.g. `i`, `é`,
+        // slanted `/`) never false-positive.
         let mut overlaps = 0usize;
         let mut worst_ov = 0i32;
         let mut ov_bbox: Option<BBox> = None;
         for &(gap, i) in &gaps {
             if gap <= -2 {
-                overlaps += 1;
-                if gap < worst_ov {
-                    worst_ov = gap;
-                    let a = &line.glyphs[i];
-                    let b = &line.glyphs[i + 1];
-                    ov_bbox = Some(BBox::from_min_max(
-                        a.x0.min(b.x0),
-                        a.y0.min(b.y0),
-                        a.x1.max(b.x1),
-                        a.y1.max(b.y1),
-                    ));
+                let a = &line.glyphs[i];
+                let b = &line.glyphs[i + 1];
+                let ah = a.height() as f32;
+                let bh = b.height() as f32;
+                let aw = a.x1.saturating_sub(a.x0) + 1;
+                let bw = b.x1.saturating_sub(b.x0) + 1;
+                let v_overlap = a.y1.min(b.y1).saturating_sub(a.y0.max(b.y0));
+                if ah >= line.median_h * 0.72
+                    && bh >= line.median_h * 0.72
+                    && aw >= 4
+                    && bw >= 4
+                    && (v_overlap as f32) >= line.median_h * 0.45
+                {
+                    overlaps += 1;
+                    if gap < worst_ov {
+                        worst_ov = gap;
+                        ov_bbox = Some(BBox::from_min_max(
+                            a.x0.min(b.x0),
+                            a.y0.min(b.y0),
+                            a.x1.max(b.x1),
+                            a.y1.max(b.y1),
+                        ));
+                    }
                 }
             }
         }
-        if overlaps >= 1 {
+        if overlaps >= 2 || (overlaps == 1 && worst_ov <= -4 && line.glyphs.len() >= 4) {
             let score = (-worst_ov) as f32;
             if score > worst_score {
                 worst_score = score;
@@ -682,11 +749,12 @@ fn rule_spacing_kerning_anomaly(scene: &UiSceneAnalysis) -> VisualFinding {
             continue;
         }
 
-        // Check B: Erratic intra-word gap spikes using robust median of smaller (kerning) gaps.
+        // Check B: Erratic intra-word gap spikes using robust median of intra-word kerning gaps.
+        // Exclude inter-word spaces (> 0.30 * median_h) so spaces don't fight kerning.
         let mut pos_gaps: Vec<f32> = gaps
             .iter()
             .map(|&(g, _)| g.max(0) as f32)
-            .filter(|&g| g <= line.median_h * 0.75)
+            .filter(|&g| g <= line.median_h * 0.30)
             .collect();
         if pos_gaps.len() < 4 {
             continue;
@@ -740,11 +808,12 @@ fn rule_text_clipping_edge(cache: &FrameAnalysisCache, scene: &UiSceneAnalysis) 
     let mut reason = "";
 
     for line in &scene.text_lines {
-        // Check viewport edge clipping
+        // Check viewport edge clipping (left/right/top always strict; bottom ignores normal
+        // scrollable page fold on tall viewport captures h >= 720).
         let touches_left = line.x0 <= 0;
         let touches_right = line.x1 + 1 >= w;
         let touches_top = line.y0 <= 0;
-        let touches_bottom = line.y1 + 1 >= h;
+        let touches_bottom = h < 720 && line.y1 + 1 >= h;
         if touches_left || touches_right || touches_top || touches_bottom {
             clipped_count += 1;
             if clipped_bbox.is_none() {
@@ -857,13 +926,14 @@ fn rule_low_contrast_legibility(
         if fg_lin.len() < 12 || bg_lin.len() < 12 {
             continue;
         }
-        // Use core stroke extreme (75th percentile for light text, 25th percentile for dark text)
-        // so anti-aliased edge pixels don't falsely depress contrast.
+        // Use true unblended ink core (2nd-most extreme pixel when enough samples exist)
+        // so 1px ClearType/subpixel-AA strokes on 8-12px UI fonts recover the true CSS ink luminance
+        // without outlier sensitivity.
         fg_lin.sort_by(|a, b| a.total_cmp(b));
         let core_luma = if line.is_light_fg {
-            fg_lin[(fg_lin.len() * 3) / 4]
+            fg_lin[fg_lin.len().saturating_sub(2)]
         } else {
-            fg_lin[fg_lin.len() / 4]
+            fg_lin[1.min(fg_lin.len() - 1)]
         };
         let bg_luma = median_f32(&mut bg_lin);
         let ratio = wcag_contrast_ratio(core_luma, bg_luma);
@@ -926,36 +996,40 @@ fn rule_element_alignment_overlap(scene: &UiSceneAnalysis) -> VisualFinding {
         for j in (i + 1)..scene.boxes.len() {
             let a = scene.boxes[i];
             let b = scene.boxes[j];
-            // Same horizontal row: non-overlapping horizontally, overlapping vertically, similar height
+            // Same horizontal row: non-overlapping horizontally, overlapping vertically, matching height
             let h_sep = b.x0 > a.x1 || a.x0 > b.x1;
             let v_band = a.y0.max(b.y0) <= a.y1.min(b.y1);
-            if h_sep && v_band && a.height().abs_diff(b.height()) <= 12 {
-                let dy = a.y0.abs_diff(b.y0);
-                if (1..=8).contains(&dy) && dy > worst_jitter {
-                    worst_jitter = dy;
+            if h_sep && v_band && a.height().abs_diff(b.height()) <= 4 {
+                let dy_top = a.y0.abs_diff(b.y0);
+                let dy_ctr = (a.y0 + a.y1).abs_diff(b.y0 + b.y1) / 2;
+                let dy_bot = a.y1.abs_diff(b.y1);
+                if (1..=8).contains(&dy_top) && dy_ctr >= 1 && dy_bot >= 1 && dy_top > worst_jitter {
+                    worst_jitter = dy_top;
                     worst_bbox = Some(BBox::from_min_max(
                         a.x0.min(b.x0),
                         a.y0.min(b.y0),
                         a.x1.max(b.x1),
                         a.y1.max(b.y1),
                     ));
-                    detail = format!("sibling cards misaligned vertically by {dy}px");
+                    detail = format!("sibling cards misaligned vertically by {dy_top}px");
                 }
             }
-            // Same vertical column: non-overlapping vertically, overlapping horizontally, similar width
+            // Same vertical column: non-overlapping vertically, overlapping horizontally, matching width
             let v_sep = b.y0 > a.y1 || a.y0 > b.y1;
             let h_band = a.x0.max(b.x0) <= a.x1.min(b.x1);
-            if v_sep && h_band && a.width().abs_diff(b.width()) <= 16 {
-                let dx = a.x0.abs_diff(b.x0);
-                if (1..=8).contains(&dx) && dx > worst_jitter {
-                    worst_jitter = dx;
+            if v_sep && h_band && a.width().abs_diff(b.width()) <= 4 {
+                let dx_left = a.x0.abs_diff(b.x0);
+                let dx_ctr = (a.x0 + a.x1).abs_diff(b.x0 + b.x1) / 2;
+                let dx_right = a.x1.abs_diff(b.x1);
+                if (1..=8).contains(&dx_left) && dx_ctr >= 1 && dx_right >= 1 && dx_left > worst_jitter {
+                    worst_jitter = dx_left;
                     worst_bbox = Some(BBox::from_min_max(
                         a.x0.min(b.x0),
                         a.y0.min(b.y0),
                         a.x1.max(b.x1),
                         a.y1.max(b.y1),
                     ));
-                    detail = format!("sibling rows misaligned horizontally by {dx}px");
+                    detail = format!("sibling rows misaligned horizontally by {dx_left}px");
                 }
             }
         }

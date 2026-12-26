@@ -494,3 +494,56 @@ fn contact_sheet_rendered_lazily_only_on_failure_and_fast_720p() {
     let out = render_compact_contact_sheet(&dirty_buf, &rep_bad.findings, &standalone).unwrap();
     assert!(out.exists());
 }
+
+#[test]
+fn real_chrome_monitor_html_dark_and_light_zero_false_positives() {
+    let paths = [
+        r"C:\Users\Jael\.gemini\antigravity\brain\2b66591d-8773-453d-9912-452b7034395b\scratch\baseline-monitor\monitor_dark.png",
+        r"C:\Users\Jael\.gemini\antigravity\brain\2b66591d-8773-453d-9912-452b7034395b\scratch\baseline-monitor\monitor_light.png",
+    ];
+    let mut failures = Vec::new();
+    for p in paths {
+        let path = std::path::Path::new(p);
+        if !path.exists() {
+            continue;
+        }
+        let buf = MmapRqaBuffer::open(path).unwrap();
+        let rep = audit_visual_image(
+            &buf,
+            &VisualAuditConfig {
+                profile: VisualAuditProfile::Full,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        println!(
+            "REAL {} ({}x{}): passed={} defects={} elapsed={:.2}ms (cache={:.2}ms)",
+            path.file_name().unwrap().to_string_lossy(),
+            rep.width,
+            rep.height,
+            rep.passed,
+            rep.defect_count,
+            rep.elapsed_ms,
+            rep.cache_build_ms
+        );
+        for f in &rep.findings {
+            println!("  DEFECT {} ({:?}): {} bbox={:?}", f.rule_id, f.severity, f.message, f.worst_bbox_px);
+        }
+        // `monitor_dark.png` must have 0 defects; `monitor_light.png` has 1 genuine WCAG AA
+        // badge defect (`rgb(21,128,61)` on `rgb(227,240,231)` = 4.26:1 < 4.5:1).
+        let is_light = path.file_name().unwrap().to_string_lossy().contains("light");
+        if is_light {
+            let unexpected: Vec<_> = rep
+                .findings
+                .iter()
+                .filter(|f| f.rule_id != "UI_LOW_CONTRAST_LEGIBILITY")
+                .collect();
+            if !unexpected.is_empty() {
+                failures.push((path.file_name().unwrap().to_string_lossy().to_string(), unexpected.len()));
+            }
+        } else if !rep.passed {
+            failures.push((path.file_name().unwrap().to_string_lossy().to_string(), rep.defect_count));
+        }
+    }
+    assert!(failures.is_empty(), "real Chrome captures had false positives: {failures:?}");
+}

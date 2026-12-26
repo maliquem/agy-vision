@@ -681,59 +681,88 @@ pub fn rule_banding_or_blur_mismatch(cache: &FrameAnalysisCache) -> VisualFindin
         };
     }
 
-    // Part A: Staircase banding / posterization on smooth-range tiles
+    // Part A: Staircase banding / posterization on horizontal spans across smooth-range regions.
+    // Scanning full row segments (rather than isolated 64x64 tiles) catches wide 24-48px bands
+    // AND requires >= 3 same-direction jumps separated by flat plateaus (>= 4px each), so flat
+    // UI cards + 1px borders (which flip sign up/down) produce zero false positives.
     let mut worst_band_score = 0.0f32;
     let mut worst_band_bbox: Option<BBox> = None;
 
-    for tile in &cache.tiles {
-        if tile.pixel_count < 1024 || tile.luma_span() < 0.14 || tile.luma_span() > 0.90 {
-            continue;
-        }
-        // Only inspect tiles that look like gradients/ramps (low overall edge density, not noisy UI)
-        if tile.mean_grad > 0.06 || tile.unique_luma_bins > 24 || tile.unique_luma_bins < 2 {
-            continue;
-        }
+    let row_step = (h / 32).max(1);
+    let mut banded_rows = 0u32;
+    let mut scanned_rows = 0u32;
+    let mut first_band_y = u32::MAX;
+    let mut last_band_y = 0u32;
 
+    for y in (0..h).step_by(row_step) {
+        let row = y * w;
+        scanned_rows += 1;
         let mut flat_steps = 0u32;
+        let mut small_steps = 0u32;
         let mut jump_steps = 0u32;
         let mut total_steps = 0u32;
-        let mut small_steps = 0u32;
+        let mut cur_run = 1u32;
+        let mut prev_dir = 0i8;
+        let mut mono_jumps = 0u32;
+        let mut max_mono_jumps = 0u32;
+        let mut prev_luma_i = (cache.luma[row] * 255.0).round() as i32;
 
-        for y in (tile.y0..tile.y1).step_by(2) {
-            let row = (y as usize) * w;
-            for x in tile.x0..tile.x1.saturating_sub(1) {
-                let d = ((cache.luma[row + x as usize + 1] - cache.luma[row + x as usize]).abs() * 255.0).round() as i32;
-                total_steps += 1;
-                if d == 0 {
-                    flat_steps += 1;
-                } else if d <= 2 {
+        for x in 0..w.saturating_sub(1) {
+            let next_luma_i = (cache.luma[row + x + 1] * 255.0).round() as i32;
+            let signed_d = next_luma_i - prev_luma_i;
+            let d = signed_d.abs();
+            total_steps += 1;
+            if d == 0 {
+                flat_steps += 1;
+                cur_run += 1;
+            } else {
+                if d <= 2 {
                     small_steps += 1;
                 } else if d >= 5 && d <= 48 {
                     jump_steps += 1;
+                    let dir = if signed_d > 0 { 1i8 } else { -1i8 };
+                    if cur_run >= 4 && (prev_dir == 0 || dir == prev_dir) {
+                        mono_jumps += 1;
+                        prev_dir = dir;
+                    } else if cur_run >= 4 {
+                        prev_dir = dir;
+                        mono_jumps = 1;
+                    } else {
+                        mono_jumps = 0;
+                    }
+                    max_mono_jumps = max_mono_jumps.max(mono_jumps);
+                } else {
+                    // Large edge jump resets monotonic gradient ramp run
+                    mono_jumps = 0;
+                    prev_dir = 0;
+                }
+                cur_run = 1;
+            }
+            prev_luma_i = next_luma_i;
+        }
+
+        if total_steps >= 128 && jump_steps >= 3 && max_mono_jumps >= 3 {
+            let flat_ratio = flat_steps as f32 / total_steps as f32;
+            let jump_vs_small = jump_steps as f32 / (jump_steps + small_steps).max(1) as f32;
+            if flat_ratio >= 0.80 && jump_vs_small >= 0.78 {
+                let score = flat_ratio * jump_vs_small;
+                banded_rows += 1;
+                first_band_y = first_band_y.min(y as u32);
+                last_band_y = last_band_y.max(y as u32);
+                if score > worst_band_score {
+                    worst_band_score = score;
                 }
             }
         }
-        if total_steps < 256 || jump_steps < 16 {
-            continue;
-        }
-        let flat_ratio = flat_steps as f32 / total_steps as f32;
-        let jump_vs_small = jump_steps as f32 / (jump_steps + small_steps).max(1) as f32;
-        let score = flat_ratio * jump_vs_small;
+    }
 
-        // Guard against a single clean 2-tone UI split: require either >= 3 distinct bands
-        // inside the tile OR multiple distinct jump positions across adjacent rows.
-        let is_multi_band = tile.unique_luma_bins >= 3
-            || (tile.unique_luma_bins == 2 && tile.luma_span() <= 0.30 && flat_ratio >= 0.90);
-
-        if is_multi_band && flat_ratio >= 0.78 && jump_vs_small >= 0.78 && score > worst_band_score {
-            worst_band_score = score;
-            worst_band_bbox = Some(BBox {
-                x: tile.x0,
-                y: tile.y0,
-                width: tile.width(),
-                height: tile.height(),
-            });
-        }
+    if scanned_rows >= 4 && banded_rows * 3 >= scanned_rows && worst_band_score > 0.0 {
+        worst_band_bbox = Some(BBox::from_min_max(
+            0,
+            first_band_y,
+            cache.width.saturating_sub(1),
+            last_band_y,
+        ));
     }
 
     // Part B: Localized extreme blur mismatch compared to sharp neighboring tiles
